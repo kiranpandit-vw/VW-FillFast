@@ -3,7 +3,7 @@
 **Windows desktop automation for SAP material processing** · Built by Kiran Pandit
 
 # ⚠️ Important Note
-Ensure that the SAP GUI language is set to English before running the automation script.
+**Ensure that the SAP GUI language is set to English before running the automation script.**
 
 VW_FillFast reads materials from a CSV file and works through the selected SAP transactions for **one material at a time**. The control panel shows the active material, current step, elapsed time and live SAP screen. After each confirmed save, it records progress in the same CSV so you can resume unfinished work.
 
