@@ -1,0 +1,15 @@
+"AIF Extracted Material numbers 
+(required Master Data)",Material Description,Gross Weight,Net Weight,Unit of Weight,Date,Status,Reference material number ,Material group (level 4),logistics group (level 3),MRP Controller,Status,MM01,MMSC,CS01,CA01,MM02
+,,,,,,,,,,,,,,,,
+4G45555421,test,"41,012","41,012",G,20.03.2026,Ready for Master data creation,REF_ZTGN_1400_E,L_SONSTIGES,775,4YS,Error 200,,,,,
+3G0555217B,sample,604,600,G,03.08.2026,Ready for Master data creation,REF_ZTGN_1400_E,L_SONSTIGES,775,4YS,Production version E001 saved,MM01 done,MMSC done,CS01,CA01 done,MM02 done
+514823118,rfvevrev,807,800,G,03.08.2026,Ready for Master data creation,REF_ZTGN_1400_E,L_SONSTIGES,755,4YS,Stopped MM02 - MM02 Material could not be verified. | Review save MM01 - Expected one popup button 'Yes'. | Review save MMSC - MMSC save unconfirmed. Verify SAP before retrying. | Review save CS01 - CS01 lost focus or a dialog opened. Review SAP.,MM01 done,MMSC done,CS01,CA01 done,
+,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,
+,,The data provided is for illustrative purposes only and does not represent actual data.,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,

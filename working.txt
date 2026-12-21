@@ -1,0 +1,34 @@
+VW_FillFast — WORKING AND OPERATOR RUNBOOK
+By Kiran Pandit
+
+01. PREPARATION
+Use an authorized Windows workstation with SAP GUI, Python 3.10+ (3.11 recommended), Tkinter and Tesseract English OCR. Install Python packages with python -m pip install -r requirements.txt. Keep main.py, defult.py and vw_fillfast.py together. Rename the uploaded launcher to vw_fillfast.py. Sign in manually to the approved SAP environment; the current window matcher expects L1P(n)/200. Use an approved test environment before production deployment (the matcher may need authorized adaptation). Back up the CSV and close Excel. Keep SAP visible, English labels and a compatible theme; do not lock the desktop.
+
+02. FIRST RUN — SAP CHECK AND SETUP
+Launch python vw_fillfast.py. Select the connection on Overview. Click Run setup. Supply a new target material, an existing copy-from reference and an existing MM02 material. The first two values may be prefilled from the selected CSV. The setup uses /nMM01, Mechanical engineering, Unvalued Material and the copy-from reference. In Select View(s), it selects Basic Data 1, Basic Data 2, Classification, MRP 1, MRP 2, MRP 3, MRP 4 and Advanced Planning. It saves Default Setting, closes the selection without creating a material, and verifies the defaults. It performs the equivalent view setup and verification using /nMM02. Only view preferences are intended to change. The setup indicator becomes dimmed after successful verification. A local marker is stored under %LOCALAPPDATA%\VW_FillFast\sap_defaults.json. Reverify when the SAP user or layout changes; the marker is not tied to the SAP username.
+
+03. CSV AND BATCH PLANNING
+Row 1 = original headers, row 2 = blank, row 3 onward = materials (logical CSV records, not physical text lines). A material, B description, C gross weight, D net weight, E unit, F date, G source status, H copy-from reference, I level 4, J level 3, K MRP controller, L comment, M MM01, N MMSC, O CS01, P CA01, Q MM02. F/G are metadata. Preserve all positions and UTF-8 encoding. Select From/To inclusive; To=0 means through the end. Blank A rows are skipped. Select transactions; completed markers are skipped. The optional L filter skips any commented row, including failures. Start with one row. Default steps MM01/MMSC/CS01 are on, CA01/MM02 off, subject to saved preferences.
+
+04. TRANSACTION EXECUTION — ONE MATERIAL AT A TIME
+MM01: Open /nMM01; enter target and reference, industry and material type; use the configured views and plant. Enter description, weights/unit, classification levels, MRP controller and configured MRP status as applicable. Navigate and save; confirm the expected result. Record MM01 done in M.
+MMSC: Open /nMMSC; use material and shared plant; enter configured storage locations (default 14: D0M1, F282, F283, F301, F302, S2M1, S3M1, W2M1, XDM1, XN87, XN85, XNM1, XZM1, F221). Default visible rows per page: 10. Verify save result, including Function carried out; record MMSC done in N.
+CS01: Open /nCS01; use material, shared plant and BOM usage Z. Save from General Item Overview and check result. No component list is imported from CSV. Record CS01 done in O.
+CA01: Open /nCA01; copy routing from the separate configured reference (default 3G8821141); shared plant is editable in SAP settings. Overall Status defaults to 4 and is editable via Edit. Save on Operation Overview and verify result. Record CA01 done in P.
+MM02: Open /nMM02; use MRP 4 and Production Versions / New Details. Version E001, description Lackieren LB, valid from current computer date, valid to 31.12.9999, alternative BOM 1, usage Z. Check BOM report and green check result, return through Overview to MRP 4 and save. Record MM02 done in Q.
+Only selected unfinished steps run. All selected work for one material precedes the next material. Verify prerequisites in SAP when skipping steps.
+
+05. INTERNAL WORKING
+The Tkinter GUI passes settings to main.py and starts a background worker. Windows window detection selects and maximizes the intended SAP session. PyAutoGUI captures the screen; Tesseract reads English text; OpenCV identifies fields, grids and embedded screen templates. Keyboard/mouse wrappers check pause/stop and foreground focus. Critical identifiers use clipboard readback or exact OCR checks. OCR is not infallible. Before a SAP save, a CSV review checkpoint is written; after recognized success, the comment and done marker are updated. The CSV is replaced atomically and external changes are checked. SAP and CSV do not form one atomic transaction: a SAP save may succeed even if the CSV update fails.
+
+06. MONITORING AND CONTROL
+Overview shows session status, elapsed time, progress, counts, active step and live SAP capture. Materials shows row data and status. Activity log supports search, filtering, export and clear view. Errors shows failed rows and screenshots. SAP settings persists configuration in control_panel_settings.json. Ctrl+Alt+P pauses/resumes; Ctrl+Alt+S stops. Floating controls remain available while SAP is active. Hover enlargement is available when idle or paused. Do not interact with SAP or clipboard during execution. Stop is cooperative and cannot undo committed changes.
+
+07. FAILURE AND RECOVERY
+Default policy stops the batch. Continue to next material skips remaining steps of a failed material when recovery is safe; some failures still stop the batch. Inspect Errors, screenshots and timestamped logs. Verify the actual SAP record before retrying any uncertain save. Keep confirmed markers, reconcile only verified review notes, reload the CSV and use the failed row range. Disable the L comment skip filter for retries. Limited MM01 save-dialog and MMSC timeout recovery exists. No automatic rollback or dry-run mode.
+
+08. SUPPLIED CSV — REVIEW REQUIRED
+The supplied file is preserved byte-for-byte. Logical row 3 has Error 200 and quoted comma-containing weights; check the SAP numeric format. Rows 4 and 5 have CS01 in O rather than the expected CS01 done; these values can block processing. Verify the actual BOM before changing markers. Row 5 also contains unresolved review notes; do not clear them without checking SAP. The source status in G is not an execution filter.
+
+09. VALIDATION AND SECURITY
+Check the syntax with python -m py_compile vw_fillfast.py main.py defult.py. Perform authorized test-system checks for setup, each transaction, two-row sequencing, pause/stop, failed save, CSV lock and restart. Compare SAP results independently. Logs and screenshots may contain confidential data. Keep real CSVs, settings, logs and embedded environment-specific information out of public repositories unless approved. This documentation is based on source inspection; live SAP execution and dependency compatibility were not tested here.

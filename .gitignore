@@ -1,0 +1,61 @@
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# SAP local settings
+control_panel_settings.json
+sap_defaults.json
+sap_config.json
+
+# Confidential material data
+*.csv
+!materialdata_sample.csv
+*.xlsx
+*.xls
+
+# Logs and reports
+logs/
+*.log
+reports/
+output/
+screenshots/
+debug/
+temp/
+backups/
+
+# Credentials
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+secrets.json
+
+# Build files
+build/
+dist/
+*.exe
+*.spec
+*.egg-info/
+
+# IDE settings
+.vscode/
+.idea/
+
+# Windows system files
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Archives
+*.zip
+*.rar
+*.7z

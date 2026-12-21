@@ -1,0 +1,7 @@
+pyautogui
+pygetwindow
+pyperclip
+pillow
+pytesseract
+opencv-python
+numpy
