@@ -12,9 +12,9 @@ Row 1 = original headers, row 2 = blank, row 3 onward = materials (logical CSV r
 
 04. TRANSACTION EXECUTION — ONE MATERIAL AT A TIME
 MM01: Open /nMM01; enter target and reference, industry and material type; use the configured views and plant. Enter description, weights/unit, classification levels, MRP controller and configured MRP status as applicable. Navigate and save; confirm the expected result. Record MM01 done in M.
-MMSC: Open /nMMSC; use material and shared plant; enter configured storage locations (default 14: D0M1, F282, F283, F301, F302, S2M1, S3M1, W2M1, XDM1, XN87, XN85, XNM1, XZM1, F221). Default visible rows per page: 10. Verify save result, including Function carried out; record MMSC done in N.
+MMSC: Open /nMMSC; use material and shared plant; enter configured storage locations (default 14:). Default visible rows per page: 10. Verify save result, including Function carried out; record MMSC done in N.
 CS01: Open /nCS01; use material, shared plant and BOM usage Z. Save from General Item Overview and check result. No component list is imported from CSV. Record CS01 done in O.
-CA01: Open /nCA01; copy routing from the separate configured reference (default 3G8821141); shared plant is editable in SAP settings. Overall Status defaults to 4 and is editable via Edit. Save on Operation Overview and verify result. Record CA01 done in P.
+CA01: Open /nCA01; copy routing from the separate configured reference (default 3G8****); shared plant is editable in SAP settings. Overall Status defaults to 4 and is editable via Edit. Save on Operation Overview and verify result. Record CA01 done in P.
 MM02: Open /nMM02; use MRP 4 and Production Versions / New Details. Version E001, description Lackieren LB, valid from current computer date, valid to 31.12.9999, alternative BOM 1, usage Z. Check BOM report and green check result, return through Overview to MRP 4 and save. Record MM02 done in Q.
 Only selected unfinished steps run. All selected work for one material precedes the next material. Verify prerequisites in SAP when skipping steps.
 
