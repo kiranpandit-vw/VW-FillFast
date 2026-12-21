@@ -1,54 +1,144 @@
-SAP MM01 Row 3 Automation
+# VW_FillFast – Installation Guide
 
-The script uses live OCR text anchors and computer vision to locate the SAP fields. It does not use fixed screen coordinates or SAP GUI COM/Scripting.
+## 1. Open Terminal
 
-INSTALL
-1. Install Python 3 for Windows.
-2. In PowerShell, in this folder, run:
-   python -m pip install -r requirements.txt
-3. Install an organization-approved Tesseract OCR Windows package. The script checks:
-   C:\Program Files\Tesseract-OCR\tesseract.exe
-   %LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe
-   If Tesseract is installed elsewhere, add it to PATH.
-4. Verify with:
-   tesseract --version
+Open the VW_FillFast folder in VS Code and select **Terminal > New Terminal**.
 
-RUN
-1. Log in to SAP through F5 Dynamic Webtop and leave the existing L1P/200 SAP GUI session open and visible.
-2. Ensure materialdata.csv is saved in this folder and is not open for editing.
-3. Run:
-   python sap_mm01_row3.py
+Alternatively, open the VW_FillFast folder in File Explorer, type `cmd` in the address bar and press Enter.
 
-WORKBOOK INPUT
-CSV file: materialdata.csv in this folder (close it in Excel before running; the script writes to it)
-Per material row (row 3 onward, until column A is empty):
-  A = Material            B = Description        C = Gross Weight       D = Net Weight
-  E = Unit of Weight      H = Reference (Copy from) material
-  I = Grupperiung Level 4 J = Grupperiung Level 3 (Classification)      K = MRP Controller (MRP 1)
-  L = Status written by the script ("Error 200", "Created", "Error on data screens")
-The first row contains headers; row 2 is blank.
+## 2. Install Required Software
 
-CONTROL PANEL (recommended)
-   python sap_control_panel.py
-Start / Pause / Stop (also Ctrl+Alt+P / Ctrl+Alt+S while SAP has focus), SAP session selector,
-settings (Industry, Material Type, Plant, MRP status, row range, options), live row statuses,
-live screen preview, filterable log; every run is logged to logs\sap_mm01_<timestamp>.log.
+Install Python and Tesseract OCR if not already installed.
 
-BEHAVIOR (per material row)
-  1. /nMM01 (confirms "data will be lost" with Yes if a previous material was left open).
-  2. Initial screen: Material = A, Copy from = H, Industry and Material Type as configured.
-  3. Enter -> Select View(s) -> Enter -> Organizational Levels: Plant and Copy From plant
-     checked/set to the configured plant (default 1400) -> Enter.
-  4. "Material already maintained" error: "Error 200" in column L, popups closed, next row.
-  5. Basic data 1: Descr. (B), Gross Weight (C), Net Weight (D), Unit of Weight (E) -> Enter.
-  6. Basic data 2 -> Enter -> Classification: Level 3 (J), Level 4 (I) -> next-screen icon.
-  7. MRP 1: material status (default 50), MRP Controller (K).
-  8. Enter through MRP 2/3/4 and Advanced Planning until "Last data screen reached" -> Yes (saves).
-  9. "Created" written to column L; continues with the next row (or stops, if configured).
-- Does not close, restart, or log off SAP. On failure a screenshot is saved under logs\.
+Run the following commands one by one in CMD or the VS Code terminal (PowerShell or CMD):
 
-SAFETY AND LIMITATIONS
-- Keep SAP visible and unobstructed; OCR cannot reliably read a covered or minimized window.
-- Move the mouse to the top-left corner to trigger PyAutoGUI's fail-safe stop.
-- If a field, dropdown option, popup, or next screen cannot be recognized confidently, the script stops rather than guessing.
-- The current SAP window title must identify system L1P and client 200, as in the supplied reference screenshots.
+```
+winget install --id Python.Python.3.11 -e
+```
+
+```
+winget install --id UB-Mannheim.TesseractOCR -e
+```
+
+- Use your organization's approved software source if winget is blocked.
+- SAP GUI for Windows must already be installed by your IT team.
+- Close and reopen the terminal after installation.
+
+## 3. Install Python Dependencies
+
+Run the following commands one by one from the VW_FillFast folder:
+
+```
+python -m venv .venv
+```
+
+```
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+```
+
+```
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+## 4. Verify Installation
+
+Run the following commands:
+
+```
+.\.venv\Scripts\python.exe --version
+```
+
+```
+.\.venv\Scripts\python.exe -m tkinter
+```
+
+Close the Tkinter test window after it opens.
+
+Ensure Tesseract OCR includes English language data (eng).
+
+## 5. Configure SAP GUI Language
+
+### ⚠️ Important Note
+
+**Ensure that the SAP GUI language is set to English before running the automation script.**
+
+The automation uses English screen labels and text recognition. Using another language may cause automation failures.
+
+### Steps to Change SAP Language to English
+
+1. Open SAP Logon.
+2. Select your SAP system and click Log On.
+3. On the SAP login screen, locate the **Language** field.
+4. Enter `EN` in the Language field.
+5. Enter your username and password.
+6. Log in to SAP.
+7. Verify that SAP menus, screen labels and transaction screens are displayed in English.
+
+### Set English as the Default SAP Language (Optional)
+
+1. Log in to SAP.
+2. Enter transaction code `/nSU3` in the SAP command field.
+3. Press Enter.
+4. Open the **Defaults** tab.
+5. Locate the **Logon Language** field.
+6. Set the language to English (`EN`).
+7. Click Save.
+8. Log out and log in again.
+
+If the language field is unavailable or restricted, contact your SAP administrator.
+
+## 6. Start VW_FillFast
+
+Ensure SAP GUI is open and you are logged in to your authorized SAP system.
+
+Run the following command:
+
+```
+.\.venv\Scripts\python.exe vw_fillfast.py
+```
+
+## 7. First-Time Setup
+
+1. Open the Overview section.
+2. Select the SAP connection.
+3. Verify that SAP status is Online.
+4. Click **Run Setup**.
+5. Provide the required material and reference details.
+6. Save and verify the default settings.
+
+This setup is required only once per SAP system and user configuration. Verify defaults again if the SAP user or screen layout changes.
+
+## 8. Start Automation
+
+1. Select the CSV file.
+2. Select the required SAP transactions.
+3. Select the material row range.
+4. Verify all settings.
+5. Click **Start Batch**.
+
+---
+
+## NEXT TIME – How to Start
+
+Open SAP GUI, log in using English (`EN`), and run the following command from the VW_FillFast folder:
+
+```
+.\.venv\Scripts\python.exe vw_fillfast.py
+```
+
+No need to reinstall packages or activate the virtual environment.
+
+---
+
+## IMPORTANT INSTRUCTIONS
+
+- Always use SAP GUI in English.
+- Keep `vw_fillfast.py`, `main.py`, `defult.py` and `requirements.txt` together.
+- The documentation ZIP does not contain the Python application scripts.
+- Close the CSV file in Excel before starting automation.
+- Keep SAP GUI visible and the desktop unlocked.
+- Avoid using the mouse or keyboard while automation is running.
+- Test with one authorized material in a test system first.
+- Use only organization-approved software and authorized SAP systems.
+
+**Verification Note:** Winget package availability, live installation and SAP language configuration have not been tested on your organization's system. SAP settings may vary depending on system configuration and user permissions.
