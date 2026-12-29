@@ -1,54 +1,89 @@
-SAP MM01 Row 3 Automation
+VW_FillFast v48  |  Windows installation
+Kiran Pandit
 
-The script uses live OCR text anchors and computer vision to locate the SAP fields. It does not use fixed screen coordinates or SAP GUI COM/Scripting.
+1. Prepare the folder
 
-INSTALL
-1. Install Python 3 for Windows.
-2. In PowerShell, in this folder, run:
-   python -m pip install -r requirements.txt
-3. Install an organization-approved Tesseract OCR Windows package. The script checks:
-   C:\Program Files\Tesseract-OCR\tesseract.exe
-   %LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe
-   If Tesseract is installed elsewhere, add it to PATH.
-4. Verify with:
-   tesseract --version
+Extract the project to a writable folder. Keep main.py, vw_fillfast.py,
+defult.py and requirements.txt together. Keep the spelling defult.py.
+Use a separate copy of your approved materialdata.csv. Back it up before use.
+The sample is for checking the layout only. It contains fictional identifiers.
 
-RUN
-1. Log in to SAP through F5 Dynamic Webtop and leave the existing L1P/200 SAP GUI session open and visible.
-2. Ensure materialdata.csv is saved in this folder and is not open for editing.
-3. Run:
-   python sap_mm01_row3.py
+2. Install the desktop software
 
-WORKBOOK INPUT
-CSV file: materialdata.csv in this folder (close it in Excel before running; the script writes to it)
-Per material row (row 3 onward, until column A is empty):
-  A = Material            B = Description        C = Gross Weight       D = Net Weight
-  E = Unit of Weight      H = Reference (Copy from) material
-  I = Grupperiung Level 4 J = Grupperiung Level 3 (Classification)      K = MRP Controller (MRP 1)
-  L = Status written by the script ("Error 200", "Created", "Error on data screens")
-The first row contains headers; row 2 is blank.
+Use your organization's approved installers for SAP GUI for Windows,
+64-bit Python 3.11 with Tcl/Tk and pip, and Tesseract OCR with English data.
+If your workstation allows winget, the following commands install Python
+and Tesseract. Skip packages already installed.
 
-CONTROL PANEL (recommended)
-   python sap_control_panel.py
-Start / Pause / Stop (also Ctrl+Alt+P / Ctrl+Alt+S while SAP has focus), SAP session selector,
-settings (Industry, Material Type, Plant, MRP status, row range, options), live row statuses,
-live screen preview, filterable log; every run is logged to logs\sap_mm01_<timestamp>.log.
+    winget install --id Python.Python.3.11 -e
+    winget install --id UB-Mannheim.TesseractOCR -e
 
-BEHAVIOR (per material row)
-  1. /nMM01 (confirms "data will be lost" with Yes if a previous material was left open).
-  2. Initial screen: Material = A, Copy from = H, Industry and Material Type as configured.
-  3. Enter -> Select View(s) -> Enter -> Organizational Levels: Plant and Copy From plant
-     checked/set to the configured plant (default 1400) -> Enter.
-  4. "Material already maintained" error: "Error 200" in column L, popups closed, next row.
-  5. Basic data 1: Descr. (B), Gross Weight (C), Net Weight (D), Unit of Weight (E) -> Enter.
-  6. Basic data 2 -> Enter -> Classification: Level 3 (J), Level 4 (I) -> next-screen icon.
-  7. MRP 1: material status (default 50), MRP Controller (K).
-  8. Enter through MRP 2/3/4 and Advanced Planning until "Last data screen reached" -> Yes (saves).
-  9. "Created" written to column L; continues with the next row (or stops, if configured).
-- Does not close, restart, or log off SAP. On failure a screenshot is saved under logs\.
+Close and reopen the terminal after installation.
 
-SAFETY AND LIMITATIONS
-- Keep SAP visible and unobstructed; OCR cannot reliably read a covered or minimized window.
-- Move the mouse to the top-left corner to trigger PyAutoGUI's fail-safe stop.
-- If a field, dropdown option, popup, or next screen cannot be recognized confidently, the script stops rather than guessing.
-- The current SAP window title must identify system L1P and client 200, as in the supplied reference screenshots.
+3. Install the Python packages
+
+In VS Code, open the project folder and choose Terminal > New Terminal.
+Alternatively, open the folder in File Explorer, type cmd in the address
+bar and press Enter. Run each line in CMD or PowerShell.
+
+    py -3.11 -m venv .venv
+    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+    .\.venv\Scripts\python.exe -m pip check
+
+If py is unavailable, check python --version and use python -m venv .venv
+with the intended Python installation. An existing working environment
+can be reused. These commands do not require activation.
+
+4. Check the installation without starting a batch
+
+    .\.venv\Scripts\python.exe -m tkinter
+
+Close the Tk test window. Then run the following as one line.
+
+    .\.venv\Scripts\python.exe -c "import main, defult, vw_fillfast; main.configure_tesseract(); print(main.pytesseract.get_languages(config=''))"
+
+The list should include eng. The application looks for tesseract.exe in
+C:\Program Files\Tesseract-OCR and in the current user's local Programs
+folder under Tesseract-OCR. It also supports the Windows PATH. If eng is
+missing, install English language data for the same Tesseract installation.
+If a Python module is missing, repeat step 3 using the same interpreter.
+
+5. Sign in to SAP in English
+
+Supported Language SAP - English
+
+Open SAP Logon and choose the authorized connection. On the sign-in
+screen, enter EN in Language and sign in manually. Confirm that menus
+and transaction labels appear in English. If already signed in using
+another language, finish any open work and sign in again with EN.
+Contact your SAP administrator if the language field is restricted.
+
+The supplied window matcher expects L1P(n)/200, where n is the session
+number. Check the system and client before running. If your approved test
+system has a different title, arrange a reviewed configuration or code
+change before testing. Keep SAP visible and the desktop unlocked.
+
+6. Launch the control panel
+
+    .\.venv\Scripts\python.exe vw_fillfast.py
+
+For future runs, open the project folder and repeat only the launch
+command after signing in. In VS Code, choose .venv\Scripts\python.exe
+as the interpreter if you use the Run button.
+
+7. Verify one authorized material
+
+Choose the SAP session and CSV on Overview. Close Excel. Review the plant,
+routing reference, storage locations and selected transactions. Choose
+one material under Materials and click Use selected rows. Confirm the
+selection on Overview. Stop after first success alone can visit multiple
+rows if earlier rows fail.
+
+Start batch sends real SAP input. The first MM01 and first MM02 reached
+in each batch save view and plant defaults during normal processing.
+There is no separate setup button. Leave the keyboard, mouse and clipboard
+alone during processing. Use Ctrl+Alt+P to pause or resume and Ctrl+Alt+S
+to request a stop. The buttons also work if hotkeys are unavailable.
+
+Check the material in SAP and review L through S in the CSV after the
+run. Read working.txt before increasing the batch size.

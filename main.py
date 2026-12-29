@@ -113,6 +113,7 @@ class Settings:
     # otherwise the OCR text of a button/tab to click.
     classification_next: str = ""
     continue_on_error: bool = False
+    selected_rows: dict[int,str] | None = None  # Explicit GUI selection by CSV row and ID
 
 
 SETTINGS = Settings()
@@ -330,12 +331,124 @@ def find_sap_window():
     return max(windows, key=lambda w: w.width * w.height)
 
 
-def foreground_title():
-    hwnd = user32.GetForegroundWindow()
+_worker = threading.local()
+_REMINDER_TITLE = re.compile(
+    r"[0-9]+\s+Reminder(?:s|\(s\))?(?:\s*[-–]\s*(?:Microsoft )?Outlook)?", re.I
+)
+
+
+def _window_title(hwnd):
     length = user32.GetWindowTextLengthW(hwnd)
     buffer = ctypes.create_unicode_buffer(length + 1)
     user32.GetWindowTextW(hwnd, buffer, length + 1)
-    return hwnd, buffer.value
+    return buffer.value
+
+
+def _outlook_pid(hwnd):
+    """Confirm the executable before sending any message to an external window."""
+    pid = ctypes.c_ulong()
+    if not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+        return None
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    process = ctypes.c_void_p(handle)
+    try:
+        path = ctypes.create_unicode_buffer(32768)
+        size = ctypes.c_ulong(len(path))
+        if kernel.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size)):
+            if Path(path.value).name.casefold() == "outlook.exe":
+                return pid.value
+    finally:
+        kernel.CloseHandle(process)
+    return None
+
+
+def _raw_foreground():
+    hwnd = user32.GetForegroundWindow()
+    return hwnd, _window_title(hwnd)
+
+
+class _ReminderGuard:
+    """Worker-only recovery for classic Outlook's English reminder list."""
+
+    def __init__(self, sap):
+        self.sap = sap
+        self.session = session_key(sap.title)
+        self.last = sap._hWnd
+        self.next_scan = 0
+        self.busy = False
+
+    def selected(self, hwnd, title):
+        return hwnd == self.sap._hWnd or (self.session and session_key(title) == self.session)
+
+    def check(self, current, force=False):
+        if self.busy or CONTROL.paused or CONTROL.stop_requested:
+            return current
+        hwnd, title = current
+        if self.selected(hwnd, title):
+            self.last = hwnd
+        if not force and time.monotonic() < self.next_scan and not _REMINDER_TITLE.fullmatch(title.strip()):
+            return current
+        self.busy = True
+        try:
+            handles = {w._hWnd for w in gw.getWindowsWithTitle("Reminder")}
+            # A slow enumeration must not trigger another scan on every focus check.
+            self.next_scan = time.monotonic() + .4
+            if _REMINDER_TITLE.fullmatch(title.strip()):
+                handles.add(hwnd)
+            closed = False
+            for handle in handles:
+                if not user32.IsWindowVisible(handle) or user32.IsIconic(handle):
+                    continue
+                if not _REMINDER_TITLE.fullmatch(_window_title(handle).strip()):
+                    continue
+                pid = _outlook_pid(handle)
+                if not pid or not _REMINDER_TITLE.fullmatch(_window_title(handle).strip()):
+                    continue
+                CONTROL.checkpoint()
+                if _outlook_pid(handle) != pid or not _REMINDER_TITLE.fullmatch(_window_title(handle).strip()):
+                    continue
+                # WM_CLOSE targets the reminder's X without a global key or Dismiss All.
+                if not user32.PostMessageW(handle, 0x0010, 0, 0) and user32.IsWindowVisible(handle):
+                    raise OSError("Could not close Outlook reminder. SAP input held.")
+                deadline = time.monotonic() + 2
+                while user32.IsWindowVisible(handle) and not user32.IsIconic(handle):
+                    CONTROL.checkpoint()
+                    if time.monotonic() >= deadline:
+                        raise OSError("Outlook reminder still visible. SAP input held.")
+                    time.sleep(.05)
+                closed = True
+            if closed:
+                time.sleep(.12)
+                if not self.selected(*_raw_foreground()):
+                    target = self.last
+                    if not user32.IsWindowVisible(target) or not self.selected(target, _window_title(target)):
+                        target = self.sap._hWnd
+                    user32.SetForegroundWindow(target)
+                    time.sleep(.15)
+                    if not self.selected(*_raw_foreground()):
+                        bring_to_front(self.sap)
+                CONTROL.checkpoint()
+                logger.info("Outlook reminder closed. Resuming selected SAP session.")
+            return _raw_foreground()
+        finally:
+            self.busy = False
+
+
+def foreground_title():
+    current = _raw_foreground()
+    guard = getattr(_worker, "reminders", None)
+    return guard.check(current) if guard else current
+
+
+def _capture_screen():
+    guard = getattr(_worker, "reminders", None)
+    if guard:
+        guard.check(_raw_foreground(), force=True)
+    return pyautogui.screenshot()
 
 
 def sap_in_front(sap):
@@ -434,9 +547,56 @@ def load_csv_rows():
     return rows, has_bom
 
 
+def format_sap_weight(raw):
+    """A single dot or comma is a decimal separator, never a thousands separator."""
+    from decimal import Decimal, ROUND_HALF_UP, localcontext
+    value=raw.strip()
+    if not value:
+        return ""
+    if not re.fullmatch(r"[+-]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)",value):
+        raise ValueError("Expected a number such as 155.4 or 155,400 without grouping separators.")
+    # Preserve integer inputs. Only explicit decimals need three fractional digits.
+    if "." not in value and "," not in value:
+        return value
+    with localcontext() as ctx:
+        ctx.prec=max(28,len(value)+5)
+        number=Decimal(value.replace(",",".")).quantize(Decimal("0.001"),rounding=ROUND_HALF_UP)
+    return format(number,".3f").replace(".",",")
+
+
+def normalize_csv_weights(rows,has_bom):
+    """Normalize C/D once before planning. Preserve headers, blanks and status cells."""
+    changed=0
+    for number,row in enumerate(rows,1):
+        if number<FIRST_DATA_ROW or not cell(row,MATERIAL_COLUMN):
+            continue
+        for column,letter in ((GROSS_WEIGHT_COLUMN,"C"),(NET_WEIGHT_COLUMN,"D")):
+            if not cell(row,column):
+                continue
+            try:
+                formatted=format_sap_weight(row[column])
+            except ValueError as exc:
+                logger.warning("Weight %s%d left unchanged: %s",letter,number,exc)
+                continue
+            if row[column]!=formatted:
+                row[column]=formatted
+                changed+=1
+    if changed:
+        CONTROL.checkpoint()
+        save_csv_rows(rows,has_bom)
+    logger.info("CSV weight formatting: %d cells updated in C and D.",changed)
+    return changed
+
+
+def validate_row_weights(number,row):
+    for column,letter in ((GROSS_WEIGHT_COLUMN,"C"),(NET_WEIGHT_COLUMN,"D")):
+        try:
+            format_sap_weight(cell(row,column))
+        except ValueError as exc:
+            raise ValueError(f"Invalid weight in {letter}{number}. {exc}") from exc
+
+
 STEP_NAMES = ("MM01","MMSC","CS01","CA01","MM02")
-STEP_MARKS = ("MM01 done","MMSC done","CS01 done","CA01 done","MM02 done")
-STEP_COMMENTS = (MM01_DONE_STATUS,MMSC_DONE_STATUS,CS01_DONE_STATUS,CA01_DONE_STATUS,MM02_DONE_STATUS)
 SAVE_CHECKPOINT = None
 CSV_SIGNATURE = None
 
@@ -446,44 +606,319 @@ def csv_signature(path):
     return st.st_size,st.st_mtime_ns,st.st_ino
 
 
+CSV_LOCK_TIMEOUT = 120.0
+
+
+class SapScreenTimeout(RuntimeError):
+    """A SAP view timed out. This is not a CSV or operating system failure."""
+
+
+class SaveUnconfirmed(RuntimeError):
+    """SAP Save was sent. Retain the review checkpoint and never repeat it."""
+
+
+class CsvAccessError(OSError):
+    """A batch-wide file problem. Never advance to the next material."""
+
+
+def _csv_unchanged(path):
+    if CSV_SIGNATURE is not None and csv_signature(path)!=CSV_SIGNATURE:
+        raise CsvAccessError(f"{path.name} changed outside this run. Reload the CSV and check the last SAP save before resuming.")
+
+
+def _csv_retry(path,action,operation):
+    """Retry only access and sharing failures. Never retry an SAP action."""
+    start=CONTROL.now()
+    next_notice=0
+    waiting=False
+    while True:
+        try:
+            result=operation()
+        except OSError as exc:
+            if not isinstance(exc,PermissionError) and getattr(exc,"winerror",None) not in (5,32,33):
+                raise
+            elapsed=CONTROL.now()-start
+            if CONTROL.stop_requested:
+                raise AutomationStopped("Stopped while CSV was locked. Check the last SAP save.") from exc
+            if elapsed>=CSV_LOCK_TIMEOUT:
+                raise CsvAccessError(
+                    f"Cannot {action} {path} after {CSV_LOCK_TIMEOUT:g}s. Close Excel, check read-only permissions "
+                    f"and OneDrive sync, then reload the CSV. Check the last SAP save before retrying. ({exc})"
+                ) from exc
+            if elapsed>=next_notice:
+                notice=f"{path.name} locked. Close Excel without editing. Retrying {action} ({int(CSV_LOCK_TIMEOUT-elapsed)}s left)."
+                logger.warning("%s %s",notice,exc)
+                EVENTS.emit("step",text=notice)
+                next_notice=elapsed+10
+            waiting=True
+            until=min(start+CSV_LOCK_TIMEOUT,CONTROL.now()+1)
+            while CONTROL.now()<until:
+                CONTROL.checkpoint()
+                time.sleep(.10)
+            CONTROL.checkpoint()
+            continue
+        if waiting:
+            logger.info("CSV access restored for %s. No SAP action repeated.",path.name)
+            EVENTS.emit("step",text="CSV access restored · "+path.name)
+        return result
+
+
+def _csv_probe(path):
+    """Check access without replacing, truncating or changing the CSV."""
+    import tempfile
+    _csv_unchanged(path)
+    if os.name=="nt":
+        from ctypes import wintypes
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        create=kernel.CreateFileW
+        create.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,
+                         ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+        create.restype=wintypes.HANDLE
+        close=kernel.CloseHandle
+        close.argtypes=[wintypes.HANDLE]
+        close.restype=wintypes.BOOL
+        # Request write and delete access for an atomic replacement. OPEN_EXISTING
+        # never creates or truncates. No delete-on-close flag is used.
+        handle=create(str(path),0x40000000|0x10000,7,None,3,0,None)
+        if handle==ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        close(handle)
+    else:
+        with path.open("r+b"):
+            pass
+    with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".fillfast-check-"):
+        pass
+    _csv_unchanged(path)
+
+
 def save_csv_rows(rows, has_bom):
-    """Replace only a complete CSV and reject concurrent external changes."""
+    """Keep the original CSV intact until the full update is ready."""
     import tempfile
     global CSV_SIGNATURE
-    path = Path(SETTINGS.csv_file)
-    tmp=None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8-sig" if has_bom else "utf-8",
-                newline="",dir=path.parent,delete=False) as stream:
-            tmp=stream.name
-            csv.writer(stream).writerows(rows)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if CSV_SIGNATURE is not None and csv_signature(path)!=CSV_SIGNATURE:
-            raise RuntimeError("CSV changed outside this run. Review SAP and the file before resuming.")
-        os.replace(tmp,path)
+    path=Path(SETTINGS.csv_file)
+    def commit():
         tmp=None
-        CSV_SIGNATURE=csv_signature(path)
-    except PermissionError as exc:
-        raise RuntimeError("CSV cannot be updated. Close Excel and check SAP before retrying.") from exc
-    finally:
-        if tmp and os.path.exists(tmp):
-            os.unlink(tmp)
+        try:
+            _csv_unchanged(path)
+            with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8-sig" if has_bom else "utf-8",
+                    newline="",dir=path.parent,prefix=".fillfast-",delete=False) as stream:
+                tmp=stream.name
+                csv.writer(stream).writerows(rows)
+                stream.flush()
+                os.fsync(stream.fileno())
+            _csv_unchanged(path)
+            os.replace(tmp,path)
+            tmp=None
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning("Could not remove CSV temporary file %s",tmp)
+    _csv_retry(path,"update",commit)
+    # Once replacement succeeds, only retry the stat, never the write.
+    CSV_SIGNATURE=_csv_retry(path,"read saved file information",lambda:csv_signature(path))
 
 
 def cell(row, column):
     return row[column].strip() if len(row)>column else ""
 
 
+def _sap_result(i,text,material):
+    """Apply the same transaction and material checks on CSV reload as at Save."""
+    if not material or not text or text.casefold().startswith(STEP_NAMES[i].casefold()+" "):
+        return False  # Code-prefixed cells are failure diagnostics.
+    if i==2 and text=="Creating BOM for material":
+        return True
+    if i==4 and text in ("Material changed","Material saved"):
+        return True
+    if i==0 and text in ("Material created","Material saved"):
+        return True
+    if i==1:
+        return mmsc_status_result(text,material)=="success"
+    if i==3:
+        return ca_saved(text,material)
+    if i==4:
+        return pv_confirmed(text,material)
+    return save_confirmed(text,STEP_NAMES[i],material)
+
+
+CONDITION_COLUMN=17  # R
+_AUDIT_PREFIX="[Check "
+
+
+TIME_HEADER = "Time taken"
+TIME_COLUMN = 18
+
+
+def duration_text(seconds):
+    total = max(0, int(seconds + .5))
+    return f"{total//3600:02}:{total//60%60:02}:{total%60:02}"
+
+
+def _set_duration(updated, elapsed):
+    if elapsed is not None:
+        updated.extend([""] * max(0, TIME_COLUMN + 1 - len(updated)))
+        updated[TIME_COLUMN] = duration_text(elapsed)
+
+
+def _condition_header(rows,has_bom):
+    """Use the existing transaction header row, protecting unrelated data in R and S."""
+    headers=rows[:FIRST_DATA_ROW-1]
+    if not headers:
+        return
+    def score(row):
+        return sum(cell(row,i).upper()==code for i,code in enumerate(STEP_NAMES,12))*10+sum(
+            bool(cell(row,i)) for i in range(17))
+    header=next((r for r in headers if cell(r,17).casefold()=="actual condition"),None)
+    if header is None:
+        header=max(reversed(headers),key=score)
+    if cell(header,17).casefold() not in ("","actual condition"):
+        raise ValueError("Column R has another header. Move its data before using Actual Condition.")
+    for n,row in enumerate(rows[FIRST_DATA_ROW-1:],FIRST_DATA_ROW):
+        if cell(row,0) and cell(row,17).casefold() not in ("","done","suspected"):
+            raise ValueError(f"R{n} contains unrelated data. Nothing overwritten.")
+    for h in headers:
+        if cell(h,TIME_COLUMN) and (h is not header or cell(h,TIME_COLUMN).casefold()!=TIME_HEADER.casefold()):
+            raise ValueError("Column S is already in use. Move its contents before recording material times.")
+    for n,row in enumerate(rows[FIRST_DATA_ROW-1:],FIRST_DATA_ROW):
+        value=cell(row,TIME_COLUMN)
+        if value and (not cell(header,TIME_COLUMN) or not re.fullmatch(r"[0-9]{2,}:[0-5][0-9]:[0-5][0-9]",value)):
+            raise ValueError(f"S{n} contains unrelated data. Nothing overwritten.")
+    if cell(header,17)!="Actual Condition" or cell(header,TIME_COLUMN)!=TIME_HEADER:
+        header.extend([""]*max(0,19-len(header)))
+        header[TIME_COLUMN]=TIME_HEADER
+        header[17]="Actual Condition"
+        save_csv_rows(rows,has_bom)
+
+
+def _audit_note(code,detail):
+    clean=" ".join(str(detail).split()).replace("|","/")[:400]
+    return f"[Check {datetime.now():%Y-%m-%d %H:%M:%S} {code}] {clean}"
+
+
+def _flag(code,detail):
+    if ACTIVE_STATUS is None:
+        return
+    notes=getattr(ACTIVE_STATUS,"notes",None)
+    if notes is None:
+        notes=ACTIVE_STATUS.notes=[]
+    if not any(note.endswith("] "+detail) for note in notes):
+        notes.append(_audit_note(code,detail))
+        (logger.info if _id_ocr_note(notes[-1]) else logger.warning)("%s",notes[-1])
+
+
+def _id_ocr_note(note):
+    # Only the two specific post-save ID diagnostics are informational.
+    return bool(re.fullmatch(
+        r"\[Check \d{4}-\d\d-\d\d \d\d:\d\d:\d\d (?:MM01|MMSC|CS01|CA01|MM02)\] "
+        r"(?:Retry )?Material mismatch: CSV .+?, OCR .+",note))
+
+
+def _selected_complete(flags,settings):
+    required=[i for i,code in enumerate(STEP_NAMES) if getattr(settings,"run_"+code.lower())]
+    return bool(required) and all(flags[i] for i in required)
+
+
+def _repair_conditions(rows,has_bom):
+    """Reconcile legacy flags without changing any SAP transaction or audit note."""
+    first=max(FIRST_DATA_ROW,SETTINGS.first_row)
+    last=min(len(rows),SETTINGS.last_row or len(rows))
+    changed=[]
+    for n in range(first,last+1):
+        if SETTINGS.selected_rows is not None and n not in SETTINGS.selected_rows:
+            continue
+        row=rows[n-1]
+        if not cell(row,0) or cell(row,17).casefold()!="suspected":
+            continue
+        try:
+            flags=completed_flags(row)
+            if review_notes(cell(row,11)) or not _selected_complete(flags,SETTINGS):
+                continue
+        except ValueError:
+            continue
+        # A disabled, failed transaction is still outstanding if nothing ran.
+        if not all(flags) and (any(cell(row,12+i) and not flag for i,flag in enumerate(flags))
+                or cell(row,11).lower().startswith(("error ","stopped "))):
+            continue
+        row[17]="Done"
+        changed.append(n)
+    if changed:
+        save_csv_rows(rows,has_bom)
+        logger.info("R updated to Done for %d previously confirmed rows: %s. L preserved.",len(changed),changed)
+    return len(changed)
+
+
+def _apply_condition(row,updated,*,done=False,extra=None):
+    """L is a permanent audit trail. R describes the selected work only."""
+    history=[x for x in cell(row,11).split(" | ") if x.startswith(_AUDIT_PREFIX)]
+    history.extend(getattr(ACTIVE_STATUS,"notes",[]) or [])
+    if extra:
+        history.append(extra)
+    updated.extend([""]*max(0,18-len(updated)))
+    if history:
+        updated[11]=" | ".join(dict.fromkeys([updated[11]]+history))
+    if extra:
+        updated[17]="Suspected"
+    elif done:
+        updated[17]="Done"
+    else:
+        # Do not declare success on a transient status or a pre-save checkpoint.
+        updated[17]="Suspected" if cell(row,17).casefold()=="suspected" else ""
+
+
+def _read_group(text):
+    found=re.search(r"\bgroup\s+([^\s.,;]+)",text,re.I)
+    return found[1] if found else ""
+
+
+def _group_issue(*readings):
+    values=list(dict.fromkeys(g for g in map(_read_group,readings) if g))
+    if len(values)>1:
+        return "Routing group OCR mismatch: "+" vs ".join(values)
+    if values and not values[0].isdigit():
+        return "Routing group OCR unclear: "+values[0]
+    if not values and any(re.search(r"\bwith group\b",x,re.I) for x in readings):
+        return "Routing group unreadable"
+    return ""
+
+
+def _material_issue(code,material,text):
+    for line in text.splitlines():
+        found=re.search(r"\bmaterial\s*[:#(]*\s+(.+)",line,re.I)
+        if not found:
+            continue
+        seen=re.split(r"\s+(?:(?:has been|was|successfully)\s+)*(?:created|changed|saved|updated|maintained)\b",
+                      found[1],maxsplit=1,flags=re.I)[0].strip(" .!)")
+        if seen.lower() in ("created","saved","changed","was saved","was created","has been created","has been saved"):
+            continue
+        # OCR sometimes inserts spaces between characters or drops the STL space.
+        def compact(value):
+            return re.sub(r"\s+","",value.upper()).lstrip("0")
+        if seen and compact(seen)!=compact(material):
+            return f"Material mismatch: CSV {material}, OCR {seen[:75]}"
+    return ""
+
+
+def material_completed(row):
+    """An explicit final status takes precedence even in an older, short CSV."""
+    return cell(row,STATUS_COLUMN).split(" | [Check ",1)[0].casefold()=="completed"
+
+
 def completed_flags(row):
     marks=[cell(row,i) for i in (12,13,14,15,16)]
-    if marks[4].casefold()!=STEP_MARKS[4].casefold():
-        marks[4]=''
-    for i,value in enumerate(marks):
-        if value and value.casefold()!=STEP_MARKS[i].casefold():
-            raise ValueError(f"Column {'MNOP'[i]} already contains unrelated data. Nothing overwritten.")
-    if any(marks):
-        return [bool(v) for v in marks]
+    flags=[]
+    for i,(code,value) in enumerate(zip(STEP_NAMES,marks)):
+        done=value.casefold() in ("done",code.lower()+" done")
+        done=done or _sap_result(i,value,cell(row,MATERIAL_COLUMN))
+        if value and not done and not value.startswith(code+" "):
+            if i!=4:
+                raise ValueError(f"Column {'MNOPQ'[i]} already contains unrelated data. Nothing overwritten.")
+        flags.append(done)
+    if any(marks[:4]) or flags[4] or marks[4].startswith("MM02 "):
+        return flags
     # Preserve the old sequential workflow when opening a legacy file.
     old = cell(row,11).casefold()
     count = {MM01_DONE_STATUS.casefold():1,"mm01 done":1,MMSC_DONE_STATUS.casefold():2,
@@ -492,6 +927,8 @@ def completed_flags(row):
 
 
 def planned_steps(row,settings=None):
+    if material_completed(row):
+        return (False,)*len(STEP_NAMES)
     settings=settings or SETTINGS
     enabled=(settings.run_mm01,settings.run_mmsc,settings.run_cs01,settings.run_ca01,settings.run_mm02)
     return tuple(on and not done for on,done in zip(enabled,completed_flags(row)))
@@ -528,6 +965,70 @@ def mmsc_timed_out(note):
     return note=="Review save MMSC - MMSC save unconfirmed. Verify SAP before retrying."
 
 
+CA01_PENDING="Review save CA01 - awaiting SAP confirmation"
+
+
+def _prior_routing(number,material):
+    """Require an exact pre-save target and a matching success from the same failed run."""
+    csv_name=Path(SETTINGS.csv_file).name
+    for path in sorted(LOG_DIR.glob("sap_mm01_*.log"),reverse=True):
+        CONTROL.checkpoint()
+        try:
+            log=path.read_text(encoding="utf-8-sig",errors="replace")
+        except OSError:
+            continue
+        for runlog in reversed(log.split("=== Run started from control panel ===")):
+            if not re.search(r"Settings: csv="+re.escape(csv_name)+r"\s",runlog):
+                continue
+            sections=re.split(r"(?m)(?=^[^\n]*?INFO\s+Row \d+ material )",runlog)
+            for part in reversed(sections[1:]):
+                if not re.search(r"INFO\s+Row "+str(number)+r" material "+re.escape(material)+r", L-Q=",part):
+                    continue
+                if "CA01 clicking Save" not in part:
+                    continue
+                if ("plant="+repr(SETTINGS.plant) not in sections[0] or
+                        "routing_ref="+SETTINGS.ca01_reference.strip()+" " not in sections[0] or
+                        "overall_status="+SETTINGS.ca01_status.strip()+" " not in sections[0]):
+                    return None
+                if part.count("CA01 clicking Save")!=1:
+                    return None
+                before,after=part.split("CA01 clicking Save")
+                if (f"CA01 verified operations Material {material} against initial field" not in before
+                        or f"CA01 verified operations Plant = {SETTINGS.plant}" not in before
+                        or CA01_PENDING not in before or not before.endswith(material+": ")):
+                    return None
+                if "CA01 Save clicked once. Verify routing in SAP before retrying." not in after:
+                    return None
+                clicks=re.findall(r"DEBUG\s+(?:click|hotkey|press|type)\s",after)
+                if len(clicks)!=1 or "click" not in clicks[0] or "SAP status (red)" in after:
+                    return None
+                narrow=re.search(r"INFO\s+SAP status \((?:blue|green)\) ([^\n]+)",after)
+                if not narrow or not re.fullmatch(r"[\w ]{1,30} was saved with group \d+ and material "+
+                       re.escape(material)+r"\.?",narrow[1].strip(),re.I):
+                    return None
+                group=_read_group(narrow[1])
+                readings=[x.split("\\n")[0] for x in re.findall(r"CA01 SAP status: '([^'\n]*)'",after)]
+                positives=[x for x in readings if _save_wording("CA01",x)=="Routing saved"]
+                if (len(positives)<2 or any(_read_group(x)!=group for x in positives)
+                        or any(re.search(r"\b(?:not|failed|error|cannot|cancelled|rejected)\b",x,re.I) for x in readings)):
+                    return None
+                return group,positives[0],path.name
+    return None
+
+
+def _recover_prior_routing(number,row):
+    material=cell(row,0)
+    evidence=_prior_routing(number,material)
+    if not evidence:
+        raise RuntimeError(f"CA01 unconfirmed. Verify routing for {material} before setting P{number} to Done. No Save sent.")
+    group,text,source=evidence
+    issue=_material_issue("CA01",material,text)
+    _flag("CA01",f"Recovered routing group {group} from {source}. {issue}".strip())
+    _confirmed_message(f"Routing was saved with group {group}")
+    logger.info("Row %d: recovered CA01 from %s without re-entry.",number,source)
+    return "ok"
+
+
 def pending_materials(rows,settings=None):
     settings=settings or SETTINGS
     first=max(FIRST_DATA_ROW,settings.first_row)
@@ -549,6 +1050,12 @@ def pending_materials(rows,settings=None):
             if not plan[i]:
                 logger.info("Row %d: %s is disabled or complete. Continuing selected steps.",number,name)
                 continue
+            if i==3 and note==CA01_PENDING and not any(plan[:3]) and not cell(row,15):
+                logger.info("Row %s: read-only CA01 save review.",number)
+                continue
+            if i==2 and note in (CS_TIMEOUT,CS_WARNING) and not any(plan[:2]):
+                logger.info("Row %s: read-only CS01 save review.",number)
+                continue
             if i==1 and mmsc_timed_out(note) and not plan[0]:
                 logger.info("Row %s: checking prior MMSC save without re-entry.",number)
                 continue
@@ -559,12 +1066,14 @@ def pending_materials(rows,settings=None):
             raise RuntimeError(f"Row {number}: {note} Verify {name} in SAP before retrying it.")
         if any(c in cell(row,MATERIAL_COLUMN) for c in "\t\r\n"):
             raise RuntimeError(f"Invalid material in row {number}.")
-        if plan[4] and cell(row,16):
+        if plan[4] and cell(row,16) and not cell(row,16).startswith("MM02 "):
             raise ValueError(f"Row {number} column Q already has unrelated data. No changes made.")
         if plan[3]:
             ref=settings.ca01_reference.strip().upper()
             if not re.fullmatch(r"[A-Z0-9_./-]+",ref) or ref==cell(row,0).upper():
                 raise ValueError(f"Check CA01 reference for row {number}. It must differ from Material.")
+        if plan[0]:
+            validate_row_weights(number,row)
         if plan[0] and not cell(row,REFERENCE_COLUMN):
             raise RuntimeError(f"CSV row {number} needs Copy From Material in H for MM01.")
         items.append((number,row))
@@ -572,23 +1081,46 @@ def pending_materials(rows,settings=None):
     return items
 
 
-def write_progress(rows,has_bom,number,comment,completed=None):
+def write_progress(rows,has_bom,number,comment,completed=None,*,elapsed=None):
     row=rows[number-1]
     updated=row.copy()
     flags=completed_flags(row)
     if completed is not None:
+        comment=" ".join(comment.split()).replace(" | "," / ")
+        if comment.startswith(("=","+","-","@")):
+            comment="'"+comment
+        if not _sap_result(completed,comment,cell(row,MATERIAL_COLUMN)):
+            raise RuntimeError("Missing or ambiguous SAP save message. Verify in SAP before resuming.")
         flags[completed]=True
     updated.extend([""]*max(0,(17 if flags[4] else 16)-len(updated)))
     updated[11]=progress_comment(cell(row,11),comment,flags)
     for i,flag in enumerate(flags):
-        if flag:
-            updated[12+i]=STEP_MARKS[i]
+        if i==completed:
+            updated[12+i]=comment
+        elif flag and not cell(row,12+i):
+            updated[12+i]="Done"  # Legacy L-only file with no recorded SAP message
+    if completed is not None:
+        if all(flags):
+            # Commit the last transaction and final material state together.
+            updated[STATUS_COLUMN]="Completed"
+        else:
+            # A partial run might leave an earlier failure in a disabled step.
+            outstanding=[cell(updated,12+j) for j,code in enumerate(STEP_NAMES)
+                         if not flags[j] and cell(updated,12+j).startswith(code+" ")]
+            if outstanding:
+                updated[STATUS_COLUMN]=progress_comment(cell(row,11),outstanding[0],flags)
+    if (completed is None or not all(flags)) and material_completed(updated):
+        # A transient SAP message must never become a final row marker.
+        updated[STATUS_COLUMN]="SAP status - Completed"
+    _apply_condition(row,updated,done=completed is not None and _selected_complete(flags,SETTINGS))
+    _set_duration(updated,elapsed)
     pending=rows.copy()
     pending[number-1]=updated
     save_csv_rows(pending,has_bom)
     row[:]=updated
     logger.info("CSV row %d L-Q: %s",number,row[11:17])
-    EVENTS.emit("row",row=number,status=row[11],marks=[cell(row,j) for j in range(12,17)])
+    logger.info("Row %d Actual Condition: %s",number,cell(row,17) or "pending")
+    EVENTS.emit("row",row=number,status=row[11],condition=cell(row,17),duration=cell(row,TIME_COLUMN),marks=[cell(row,j) for j in range(12,17)])
 
 
 def before_sap_save():
@@ -596,7 +1128,232 @@ def before_sap_save():
     EVENTS.emit("step",text="Saving and waiting for SAP confirmation")
     if SAVE_CHECKPOINT is None:
         raise RuntimeError("No active CSV row. Save cancelled.")
+    if ACTIVE_STATUS is not None and ACTIVE_STATUS.kind=="red":
+        raise RuntimeError("SAP error: "+ACTIVE_STATUS.text)
     SAVE_CHECKPOINT()
+
+
+# Status text is diagnostic. Only the transaction's own save checks can record completion.
+ACTIVE_STATUS = None
+
+
+def _status_patch(frame,sap):
+    """Locate the colored SAP message icon and isolate its single line of text."""
+    left=max(0,sap.left)
+    bottom=min(frame.height,sap.top+sap.height)
+    right=min(frame.width,sap.left+sap.width,left+1200)
+    if right-left<240 or bottom<65:
+        return None
+    band=frame.crop((left,bottom-64,left+85,bottom)).convert("RGB")
+    r,g,b=np.asarray(band,dtype=np.int16).transpose(2,0,1)
+    colors=(("red",(r>145)&(r-g>70)&(r-b>60)),
+            ("green",(g>100)&(g-r>18)&(g-b>35)),
+            ("yellow",(r>165)&(((g>115)&(b<100)&(r>=g))|((g>145)&(np.abs(r-g)<50)&(np.minimum(r,g)-b>65)))),
+            ("blue",(b>140)&(b-r>65)&(b-g>25)))
+    for kind,mask in colors:
+        ys=np.flatnonzero(mask.sum(axis=1)>=3)
+        for group in reversed(np.split(ys,np.where(np.diff(ys)>2)[0]+1)):
+            if not 7<=len(group)<=35:
+                continue
+            xs=np.flatnonzero(mask[group].sum(axis=0)>=2)
+            if not 7<=len(xs)<=36 or xs[-1]-xs[0]>38 or xs[0]<5:
+                continue
+            size=max(len(group),len(xs))
+            cy=bottom-64+int(round((group[0]+group[-1])/2))
+            if not 10<=bottom-cy<=48:
+                continue
+            x=left+int(xs[-1])+max(3,round(size*.28))
+            h=max(10,round(size*.70))
+            strip=frame.crop((x,cy-h,right,cy+h+1)).convert("L")
+            ink=np.asarray(strip)<145
+            # End at the first long blank gap, before SAP branding and session data.
+            columns=np.flatnonzero(ink.any(axis=0))
+            if not len(columns) or columns[0]>size*2:
+                continue
+            letters=np.split(columns,np.where(np.diff(columns)>max(36,size*3))[0]+1)[0]
+            if len(letters)<8:
+                continue
+            return kind,strip.crop((0,0,min(strip.width,int(letters[-1])+8),strip.height))
+    return None
+
+
+class TransactionStatus:
+    def __init__(self,sap,update):
+        self.sap=sap
+        self.update=update
+        self.previous=None
+        self.kind=self.text=self.confirmation=""
+        self.notes=[]
+        try:
+            self.observe(_capture_screen(),baseline=True)
+        except Exception:
+            logger.debug("No initial SAP status image",exc_info=True)
+
+    def observe(self,frame,baseline=False):
+        if foreground_title()[0]!=self.sap._hWnd:
+            return
+        patch=_status_patch(frame,self.sap)
+        if not patch:
+            self.previous=None
+            return
+        kind,strip=patch
+        key=(kind,strip.size,strip.tobytes())
+        if key==self.previous:
+            return
+        if baseline:
+            self.previous=key
+            return
+        try:
+            text=pytesseract.image_to_string(strip.resize((strip.width*3,strip.height*3)),
+                                             lang="eng",config="--psm 7",timeout=3)
+        except Exception:
+            logger.warning("Could not read SAP message",exc_info=True)
+            return
+        text=" ".join(text.split()).replace(" | "," / ")[:420]
+        if not re.search("[A-Za-z]{2}",text):
+            return
+        self.previous=key
+        if text.startswith(("=","+","-","@")):
+            text="'"+text
+        if (kind,text)==(self.kind,self.text):
+            return
+        self.kind,self.text=kind,text
+        logger.info("SAP status (%s) %s",kind,text)
+        self.update(text)
+
+    def success(self,i,material):
+        # Prefer the same narrow status strip used in L. Wider OCR may include
+        # unrelated footer lines. Never copy an intermediate green message.
+        if i==0 and self.confirmation in ("Material created","Material saved"):
+            return self.confirmation
+        if i==2 and self.confirmation and "\n" not in self.confirmation:
+            return self.confirmation
+        if self.kind=="green" and _sap_result(i,self.text,material):
+            return self.text
+        for line in reversed(self.confirmation.splitlines()):
+            if _sap_result(i,line,material):
+                return line
+        return " ".join(self.confirmation.split())
+
+
+def _confirmed_message(bar):
+    if ACTIVE_STATUS is not None:
+        ACTIVE_STATUS.confirmation=str(bar).strip()
+
+
+MAINTAINED_STATUS="Material already maintained for this transaction/event"
+
+
+class AlreadyMaintained(RuntimeError):
+    def __init__(self,dialog):
+        super().__init__(MAINTAINED_STATUS)
+        self.dialog=dialog
+
+
+def _maintained_dialog(sap,image):
+    """Only recognize the selected session's active Error window."""
+    handle,title=foreground_title()
+    key=session_key(sap.title)
+    if not key or handle==sap._hWnd or normalize(title)!=normalize(key+" Error"):
+        return None
+    window=gw.getActiveWindow()
+    if not window or window._hWnd!=handle:
+        return None
+    x,y,w,h=window.left,window.top,window.width,window.height
+    if w<250 or h<95 or x<0 or y<0 or x+w>image.width or y+h>image.height:
+        return None
+    # Exclude the red focus brackets and right-hand decoration on the SAP error.
+    for left,top,right,bottom in ((.087,.205,.84,.63),(.075,.175,.97,.72)):
+        strip=image.crop((x+round(w*left),y+round(h*top),x+round(w*right),y+round(h*bottom))).convert("L")
+        text=pytesseract.image_to_string(strip.resize((strip.width*2,strip.height*2)),
+                                         lang="eng",config="--psm 6",timeout=4)
+        words=" ".join(re.findall(r"[a-z]+",text.casefold()))
+        if words=="material already maintained for this transaction event":
+            return (handle,title) if foreground_title()==(handle,title) else None
+    return None
+
+
+def _org_cancel_point(image,anchor):
+    """Check for the red X in the bottom right of the recognized SAP org dialog."""
+    x,y,scale=anchor
+    cx,cy=x+round(718*scale),y+round(291*scale)
+    radius=round(12*scale)
+    rgb=np.asarray(image.crop((cx-radius,cy-radius,cx+radius,cy+radius)).convert("RGB"),dtype=int)
+    r,g,b=rgb.transpose(2,0,1)
+    red=(r>145)&(r-g>70)&(r-b>65)
+    if not .08<red.mean()<.42:
+        return None
+    yy,xx=np.nonzero(red)
+    if abs(xx.mean()-radius)>3*scale or abs(yy.mean()-radius)>3*scale:
+        return None
+    return cx,cy
+
+
+def _cancel_setup_popup(sap,current):
+    """Only cancel a verified setup popup, never confirm a save or exit question."""
+    if foreground_title()!=current or not sap_in_front(sap):
+        return
+    if normalize(current[1]).endswith("organizational levels"):
+        image=_capture_screen()
+        anchor=mm02_find(image,sap,"org")
+        point=_org_cancel_point(image,anchor) if anchor else None
+        if point and foreground_title()==current:
+            CONTROL.checkpoint()
+            if foreground_title()==current:
+                logger.info("Closing Organizational Levels via verified Cancel at %s",point)
+                click(*point)
+            return
+    if foreground_title()==current:
+        press("esc")
+
+
+def _leave_maintained(sap,dialog):
+    """Acknowledge one exact duplicate error and wait through the MM01 dialog stack."""
+    CONTROL.checkpoint()
+    if _maintained_dialog(sap,_capture_screen())!=dialog or foreground_title()!=dialog:
+        raise FieldVerificationError("MM01 error window changed. Check SAP before resuming.")
+    key=session_key(sap.title)
+    allowed={normalize(key+" "+t) for t in ("Organizational Levels","Select View(s)","Select Views")}
+    press("enter")
+    seen={dialog}
+    deadline=CONTROL.now()+SETTINGS.screen_timeout
+    while CONTROL.now()<deadline:
+        CONTROL.checkpoint()
+        time.sleep(.25)
+        current=foreground_title()
+        handle,title=current
+        if current in seen or not handle:
+            continue
+        if handle==sap._hWnd:
+            if SCREEN_TITLE.rstrip(")") in normalize(title):
+                time.sleep(.45)
+                if foreground_title()==current:
+                    logger.info("MM01 initial screen ready after duplicate material.")
+                    return
+            continue
+        if session_key(title)!=key or normalize(title) not in allowed:
+            break
+        time.sleep(.35)
+        if foreground_title()!=current:
+            continue
+        seen.add(current)
+        _cancel_setup_popup(sap,current)
+    raise FieldVerificationError("MM01 did not return to its initial screen. No further keys sent.")
+
+
+def _next_setup_row(rows,number,settings):
+    from dataclasses import replace
+    for n in range(number+1,min(len(rows),settings.last_row or len(rows))+1):
+        row=rows[n-1]
+        if not cell(row,0) or material_completed(row) or cell(row,11).startswith("Material already maintained for this"):
+            continue
+        if settings.skip_done and cell(row,11):
+            continue
+        if review_notes(cell(row,11)) or any(completed_flags(row)):
+            continue
+        setup_candidate(rows,replace(settings,first_row=n,last_row=n))
+        return n,row
+    return None
 
 
 def screenshot():
@@ -604,7 +1361,15 @@ def screenshot():
     CONTROL.checkpoint()
     if SAP_WINDOW is not None:
         ensure_sap_active(SAP_WINDOW)
-    image = pyautogui.screenshot()
+    image = _capture_screen()
+    if ACTIVE_STATUS is not None:
+        if getattr(ACTIVE_STATUS,"mm01_pending",False):
+            dialog=_maintained_dialog(SAP_WINDOW,image)
+            if dialog:
+                raise AlreadyMaintained(dialog)
+        ACTIVE_STATUS.observe(image)
+        if ACTIVE_STATUS.kind=="red":
+            raise RuntimeError("SAP error: "+ACTIVE_STATUS.text)
     EVENTS.emit("screen", image=image)
     if SETTINGS.save_screens:
         SETTINGS.screens_dir.mkdir(parents=True, exist_ok=True)
@@ -614,6 +1379,13 @@ def screenshot():
 
 def capture_ocr():
     image = screenshot()
+    # Always take a live screenshot (including status and focus checks).
+    # Only reuse full-screen OCR for an exact repeat within the current step.
+    screen_key = (image.mode, image.size, OCR_SCALE, image.tobytes())
+    cached = getattr(_worker, "ocr_cache", None)
+    if cached and time.monotonic() < cached[0] and screen_key == cached[1]:
+        logger.debug("Unchanged screen. Reusing full-screen OCR.")
+        return image, [w.copy() for w in cached[2]], [line.copy() for line in cached[3]]
     started = time.perf_counter()
     ocr_image = cv2.resize(
         np.array(image), None, fx=OCR_SCALE, fy=OCR_SCALE, interpolation=cv2.INTER_CUBIC
@@ -661,6 +1433,10 @@ def capture_ocr():
                 "height": bottom - top,
             }
         )
+    if lines and ACTIVE_STATUS is not None:
+        _worker.ocr_cache = (time.monotonic()+3, screen_key, [w.copy() for w in words], [line.copy() for line in lines])
+    else:
+        _worker.ocr_cache = None
     logger.debug("screen OCR: %d lines in %.2fs", len(lines), time.perf_counter() - started)
     return image, words, lines
 
@@ -938,6 +1714,12 @@ def read_field_best(image, rect, kind, expected):
     """OCR a field crop with progressively more expensive passes; stop as soon
     as a reading matches the expected value. Returns (best_text, best_score)."""
     crop = field_crop(image, rect)
+    key = (tuple(rect), kind, expected, crop.shape, crop.tobytes())
+    cached = getattr(_worker, "field_read", None)
+    if cached and time.monotonic() < cached[0] and key == cached[1]:
+        logger.debug("Unchanged field. Reusing exact OCR match.")
+        return cached[2]
+    _worker.field_read = None
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
     _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     whitelist = ""
@@ -959,6 +1741,8 @@ def read_field_best(image, rect, kind, expected):
             best_text, best_score = text, score
         if best_score >= threshold:
             break
+    if ACTIVE_STATUS is not None and best_text and best_text == expected:
+        _worker.field_read = (time.monotonic()+3, key, (best_text, best_score))
     return best_text, best_score
 
 
@@ -973,22 +1757,15 @@ def verify_rect(rect, value, kind):
     return text, score >= verify_threshold(kind)
 
 
-def clear_field():
-    """Empty the focused SAP field without relying on text selection."""
-    press("end")
-    press("backspace", presses=45, interval=0.01)
-    time.sleep(0.1)
-
-
-def read_selected_value():
-    """Copy from the focused SAP field with an empty clipboard, never the paste source."""
-    press("end")
-    hotkey("shift", "home")
+def read_selected_value(copy_key="c"):
+    """Clear the paste source before selecting, retaining SAP auto-copy if available."""
     pyperclip.copy("")
     if pyperclip.paste():
-        raise RuntimeError("Clipboard could not be cleared for SAP verification.")
-    hotkey("ctrl", "c")
-    until = CONTROL.now() + .45
+        raise FieldVerificationError("Clipboard could not be cleared for SAP verification.")
+    press("end")
+    hotkey("shift", "home")
+    hotkey("ctrl", copy_key)
+    until = CONTROL.now() + .65
     while CONTROL.now() < until:
         CONTROL.checkpoint()
         copied = pyperclip.paste()
@@ -998,10 +1775,152 @@ def read_selected_value():
     return ""
 
 
+def _underscore_match(frame,rect,expected,seen):
+    """Require exact letters/digits and a visible low stroke at every separator."""
+    expected=expected.upper()
+    seen=seen.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]+(?:_[A-Z0-9]+)+",expected):
+        return False
+    if not seen or seen.replace("_","")!=expected.replace("_",""):
+        return False
+    # Reject OCR separators at positions incompatible with the expected value.
+    if not re.fullmatch(expected.replace("_","_?"),seen):
+        return False
+    # Work from the original pixels. Ignore SAP's beveled field border.
+    x,y,w,h=rect
+    if w<20 or h<13:
+        return False
+    pixels=np.asarray(frame.crop((x+3,y+3,x+w-3,y+h-2)).convert("L"))
+    for threshold in (145,180):
+        ink=pixels<threshold
+        ys,xs=np.nonzero(ink)
+        if len(xs)<8:
+            continue
+        start,end=int(xs.min()),int(xs.max())+1
+        pitch=(end-start)/len(expected)
+        if not 4<=pitch<=h*.8:
+            continue
+        # The main character band excludes the thin lines below the baseline.
+        main=np.flatnonzero(ink.sum(axis=0)>=max(3,round(pitch*.33)))
+        if len(main)<2:
+            continue
+        body=np.flatnonzero(ink[:,main].any(axis=1))
+        if len(body)<5:
+            continue
+        baseline=int(body[-1])
+        good=True
+        for i,ch in enumerate(expected):
+            lo=round(start+(i+.15)*pitch)
+            hi=round(start+(i+.85)*pitch)
+            cell=ink[:,lo:hi]
+            if ch!="_":
+                if cell[:baseline+1].sum()<3:
+                    good=False
+                    break
+                continue
+            low=cell[baseline+1:]
+            if cell[:baseline+1].any() or not low.size or low.sum(axis=1).max()<.8*(hi-lo):
+                good=False
+                break
+        if good:
+            logger.info("Verified all %d underscore positions in SAP field image.",expected.count("_"))
+            return True
+    return False
+
+
+def _smooth_id_match(gray,value):
+    """Try antialiased text when hard thresholding loses parts of 5, 8 or B."""
+    if not re.fullmatch(r"[A-Za-z0-9]{5,40}",value):
+        return False
+    from PIL import Image, ImageOps
+    yy,xx=np.nonzero(gray<145)
+    if len(xx)<5:
+        return False
+    # Include all ink, never crop to the expected ID length.
+    im=Image.fromarray(gray).crop((int(xx.min()),int(yy.min()),int(xx.max()+1),int(yy.max()+1)))
+    im=ImageOps.autocontrast(im)
+    for scale,mode in ((4,7),(3,13)):
+        CONTROL.checkpoint()
+        enlarged=im.resize((im.width*scale,im.height*scale),Image.Resampling.LANCZOS)
+        sample=ImageOps.expand(enlarged,border=20,fill=255)
+        result=pytesseract.image_to_string(sample,lang="eng",config=f"--psm {mode}",timeout=3)
+        if result.strip().upper()==value.upper():
+            return True
+    return False
+
+
+
+class FieldVerificationError(RuntimeError):
+    """An uncertain field is an automation problem. Do not move to another row."""
+
+
+# 10 x 16 grayscale character samples from SAP material and numeric fields.
+# Never substitute OCR look-alikes by spelling alone.
+_ID_TILES = {
+    '3': 'eJxtxj0OAUEYAFCKbSR+boJEu0dwASWtRqNVUSocwAXcQL0JyRYqjSgmGd/vjJmdTfQklF71iL4QxTGzT4YwvoSBpUIivkybrUFBqOfunmXT/gwsQPTjo6Snqso6v7HWUPYafRNTsFD7x2J4D2Cr6IKZb1XUKrDOljHsJgXbVecqTg+jLMtPhPLD/G9vxFx+TA==',
+    'G': 'eJxtjDEKwkAUBUFj5QmscgMLCYikEL2AVl7Fe4j3EEQ8QUBQxGApFtnN/vf3Zzerna2LtVMNUwyDf4AB8xH4Gi6aMsQeHmydSKyW+T4bJdkmV+6cF6Lf26H3y30j2hqjyvRJNdCIv2XBcvUKujmlmh6DpNtZu8VBpG6vU9BxXDC3u3kbqnLST3qrC+KaQGz/8wWN+3vI',
+    '0': 'eJxtwT0OAUEUAGDhNNYhNCqFSqLxk2wjcQEqtZIQpUtodk+gk6iXZHbnzbx5783MbpyARuf7EBHtF6KupTIWAnNQTQwozBxZTr32vGRuYLcP7jZi0uUA3s5Mrqa+L4qAbnpWIUvAAadbJXkCuvLLNepHn8Tb1YHl1S101MPMkz1urLnMGiJyaaszfjqhH6Y/PvqNfsA=',
+    '8': 'eJx1w0EKAVEYB3BS7mBh5wSoSZIs2FlaTrmCE7iJtY0tG2VFU2yUlDKmed77vu//3sy8cQMu4Fc/JmYmol92GXutUDAJpNDWgNn0K7VQW2VouINbhVpL1HsnpWk+iuzV2JT6NIldjnPQCboHSqxZ3D/YL8mpaIBcbq0rcJx7V+bTp4/T0VawHlvlzaVdr85ST4CwCP74Ah41fLE=',
+    '5': 'eJxtw0EOAUEQBdAZExmnEUs3sHAMkWArDiGxFBLhElbDVYREdFfVr+oe3TdgYeklj5iImb/VgoVgbYIq4cFefVKddcuqGt8BXewlgdnjNj+9hM0k6PRAGhxZTJOiLjo7JwRxMWN0jT6Tb7NsluDnG0FkvTLb9hvBsW5U6Dwse4MLiPEj+OMDWeN9NQ==',
+    '2': 'eJx7/uz5s+cg9PzFizvvgdTjr8+fPvv66uWzD89ePH32+JgVA3/9o2cvXj9Qm/r4hHvF+/evOyo+vXt+yuLlyyfvgLqervN5+fLd09evX1+y2vvy5bN7b+9ftN30/OWzt4/eHLc48Pb9qydPXi4zu/b0/ctXT18Xxd16+ei40+vnz11YOFgYWXVevXoJBQgWMgAA8r198w==',
+    '1': 'eJx79vz5MyACgqcf3j149fwVELz48PTFmzevgaynD16ssygGid0/Yd+9uhzEevny6Ys1lRDWgycbSyGsjy/WhrwCM9882egHYrx58uzVDp8n34Csd89fbPV48fTlq9fvnj5a7/7mLVDZEX4GDnZGprlvXryEglcvsQAA2euDGg==',
+    '7': 'eJx79uTli5evXr16+fLNo5dvXr9+/fb164/vnr5+8u75qye3n2xiYWVgYuK99fr1Gs+n71/f1bj8CgRevtgQ+A7MevI0cz6E9f6x9tW3YNabjT5P37wAsV7nTH/y+imI9Uh135NHz0Gs7ZqvHj4Dy6YUPX/6+sVLvAAAbqGDUQ==',
+    'B': 'eJx7+RIGPrx98/r16w9PHr56+e7FixcvX715/fL5y1dA8PrVm3cXRJiZGRn5Jn1/+vSRxq37j9bzbnz+9JHSlTe3X2VPBbK0zj96vEx+M5ClyMbGzlTw+sOb+2rnXj5906b99MlDrbMfX7966Lrt4z3V8/ffvloifumYLBMLEwOr3tanL1++ANv/4sVLLAAAZ3R0yg==',
+    '9': 'eJw1zTEKwlAQBFBI8SuPIaQQvEUaG5uIpBVygFTiCbyAB5CApaWHsPAUWmgnCcS/f3dnXQKZ6jHFjIiw6BiYR9IAF2AK8o7rLKs6YkWz/eK9J1HkT1BqrwxbfED9+RiBZvPT03IdFboLob6VAywxhNtD9Dkz9PO7Kxm9igt5swqz6qFG461/KiZhkvMPmEiH5w==',
+}
+
+
+def _sap_id_pixels(frame,rect,expected,observed):
+    """Require fixed pitch, no extra ink, and a positive glyph match at each discrepancy."""
+    import base64, zlib
+    expected=expected.upper()
+    observed=observed.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{5,40}",expected) or len(expected)!=len(observed):
+        return False
+    if not re.fullmatch(r"[A-Z0-9]+",observed):
+        return False
+    differences=[i for i,ch in enumerate(expected) if observed[i]!=ch]
+    if not differences or any(expected[i] not in _ID_TILES for i in differences):
+        return False
+    x,y,w,h=rect
+    if not 23<=h<=28 or 10*len(expected)+7>w:
+        return False
+    pixels=np.asarray(frame.crop((x,y,x+w,y+h)).convert("L"))
+    refs={c:np.frombuffer(zlib.decompress(base64.b64decode(_ID_TILES[c])),np.uint8).astype(float)
+          for c in set(expected) if c in _ID_TILES}
+    for top in (4,3,5,2,6):
+        for left in (4,3,5,2,6):
+            end=left+10*len(expected)
+            if end>w-2:
+                continue
+            strip=pixels[top:top+16]
+            if np.any(strip[:,2:left]<130) or np.any(strip[:,end:w-2]<130):
+                continue
+            cells=strip[:,left:end].reshape(16,len(expected),10).transpose(1,0,2)
+            if any(np.count_nonzero(tile<145)<4 for tile in cells):
+                continue
+            # Check all available reference characters at one shared alignment.
+            for ch,tile in zip(expected,cells):
+                if ch not in refs:
+                    continue
+                a=tile.astype(float).ravel()
+                b=refs[ch]
+                a=a-a.mean()
+                b=b-b.mean()
+                score=float(a@b)/max(1.,float(np.linalg.norm(a)*np.linalg.norm(b)))
+                if score<.957:
+                    break
+            else:
+                logger.info("SAP ID %s verified from field pixels at positions %s (OCR %s)",
+                            expected,[i+1 for i in differences],observed)
+                return True
+    return False
+
+
 def exact_field(frame, rect, value):
     text, _ = read_field_best(frame, rect, "identifier", value)
-    if text.strip().upper() == value.upper():
-        return True, text
+    if text.strip().upper() == value.upper() or _underscore_match(frame,rect,value,text) or _sap_id_pixels(frame,rect,value,text):
+        return True, value
     # Re-read the same pixels, not a re-paste. Crop the unused width so a
     # leading digit isn't clipped by segmentation or joined to a box border.
     gray = cv2.cvtColor(field_crop(frame, rect),cv2.COLOR_RGB2GRAY)
@@ -1016,8 +1935,10 @@ def exact_field(frame, rect, value):
         chars = "0123456789" if value.isdigit() else "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./"
         alt = pytesseract.image_to_string(crop,lang="eng",
             config=f"--psm {mode} -c tessedit_char_whitelist={chars}").strip()
-        if alt.upper()==value.upper():
-            return True,alt
+        if alt.upper()==value.upper() or _underscore_match(frame,rect,value,alt) or _sap_id_pixels(frame,rect,value,alt):
+            return True,value
+    if _smooth_id_match(gray,value):
+        return True,value
     return False,text
 
 
@@ -1034,96 +1955,330 @@ def verify_unchanged(frame,rect,value,signature):
     return exact_field(frame,rect,value)[0]
 
 
-def paste_sap_value(value, name, *, command=False, readback=False):
+def _toolbar_match(frame,region,encoded,limit):
+    import base64
+    x,y,w,h=region
+    gray=np.asarray(frame.crop((x,y,x+w,y+h)).convert("L"))
+    sample=cv2.imdecode(np.frombuffer(base64.b64decode(encoded),np.uint8),0)
+    best=None
+    for scale in (1,1.25,1.5,2,.9,1.1,1.75):
+        probe=cv2.resize(sample,None,fx=scale,fy=scale)
+        ph,pw=probe.shape
+        if ph>h or pw>w:
+            continue
+        scores=cv2.matchTemplate(gray,probe,cv2.TM_CCOEFF_NORMED)
+        _,peak,_,(u,v)=cv2.minMaxLoc(scores)
+        if peak>=limit and (best is None or peak>best[0]):
+            best=(peak,x+u+pw//2,y+v+ph//2,scale)
+    return best
+
+
+def _command_box(frame):
+    sap=SAP_WINDOW
+    if sap is None or foreground_title()[0]!=sap._hWnd:
+        raise FieldVerificationError("SAP command field unavailable. Check the active session.")
+    x,y=max(0,sap.left),max(0,sap.top)
+    hit=_toolbar_match(frame,(x,y+30,125,140),"iVBORw0KGgoAAAANSUhEUgAAABYAAAAXCAAAAAAqg+BCAAAB6klEQVQoFSXBO2hTURgA4P8/59x7btImJYTWJEWjaesDFAdBcZHipFBxkCqOToI4aEoFLejY1AduguIgPgbRxUFQuhQpBSm4aMVSSE1jY4aE5p2be875j5Z+HyrYZg0JboAHLmr4DxVYACgs/oJKM3UUxtMtCYxQW63lm2/pgXa/06vT2vhl2w0x1BYVvV1OxcgVQZM2Tp1njkbUYHLgZ0h1/ajUslZM3PCoh4ZeF2CYegFFsLHV2zs2fzhyTiAV7h8RGqwFVCUZuiZny8HcEJrnlQS1BFrqttt3bOzjV8+MXMTg3Z9wuONLS3arNqv6Py/RwPAkqqmDHafi9jFqbMykRCmX4bo3jer6sWL9DP8U8ZqTh3w7J+P9ZukZquyJleCus/IwMnGWP1HrGeHaH49R3xrLM28qXFeDML+Ag07I8L8zSLf3bHbjWVGlVHvhi4ij57uNaQzel2WnEs0KTusP9hsHI0UxegHN2qPjrFZI3GyF78VCgCCXdS6Bhl5+lyPmd8Kh1VGLkPy5LzbBUXe9p35zt2oEItruk0F56IqrXTSgX/DVA7zqq7jkTTefvsqQoUHL7OKrZFJJr7oZLl06TYwBGgBmqfMhr9o8nnFP7iKLCGgAMGCMk5JWc4taAAIgwQ6EbRZ2/ANf7u2vJ/9WTQAAAABJRU5ErkJggg==",.78)
+    if not hit:
+        raise FieldVerificationError("SAP command toolbar not found. No command sent.")
+    _,cx,cy,scale=hit
+    # Require the dropdown arrow as well as the green Enter icon.
+    arrow=frame.crop((cx+round(180*scale),cy-round(6*scale),
+                      cx+round(200*scale),cy+round(6*scale))).convert("L")
+    if (np.asarray(arrow)<125).sum()<4:
+        raise FieldVerificationError("Expand the SAP command field before running.")
+    return (cx+round(28*scale),cy-round(9*scale),round(151*scale),round(18*scale))
+
+
+def _command_ink(rect):
+    frame=screenshot()
+    if _command_box(frame)!=rect:
+        raise FieldVerificationError("SAP command toolbar moved. No command submitted.")
+    x,y,w,h=rect
+    pixels=np.asarray(frame.crop((x,y,x+w,y+h)).convert("L"))
+    return np.flatnonzero((pixels<130).any(axis=0))
+
+
+def _select_command(guard,expected=None):
+    """Select the current command directly, even when it contains a material ID."""
+    guard()
+    rect=_command_box(screenshot())
+    if expected is not None and rect!=expected:
+        raise FieldVerificationError("SAP command box moved. No replacement sent.")
+    guard()
+    click_rect(rect,x_offset=max(3,round(rect[3]*.3)))
+    guard()
+    ink=_command_ink(rect)
+    occupied=len(ink)>0 and int(ink[-1]-ink[0]+1)>max(2,round(rect[3]/8))
+    guard()
+    hotkey("ctrl","a")
+    time.sleep(.15)
+    guard()
+    # SAP auto-copy may replace clipboard contents on selection. Stage the
+    # transaction only after this selection, never before it.
+    return rect,occupied
+
+
+def _check_replaced_command(rect,guard,value):
+    """Read back an occupied box independently of the original paste source."""
+    for attempt in range(2):
+        guard()
+        if _command_box(screenshot())!=rect:
+            raise FieldVerificationError("SAP command field moved. No Enter sent.")
+        guard()
+        pyperclip.copy("")
+        if pyperclip.paste():
+            raise FieldVerificationError("Command clipboard could not be cleared. No Enter sent.")
+        guard()
+        hotkey("ctrl","a")
+        time.sleep(.10)
+        guard()
+        hotkey("ctrl","c")
+        copied=""
+        for _ in range(12):
+            time.sleep(.06)
+            guard()
+            copied=pyperclip.paste()
+            if copied:
+                break
+        guard()
+        press("end")
+        if copied.casefold()==value.casefold():
+            logger.info("SAP command replacement verified: %s",value)
+            return
+        if attempt==0:
+            logger.warning("SAP command replacement not confirmed. Retrying Ctrl+A and Ctrl+V once.")
+            _select_command(guard,rect)
+            pyperclip.copy(value)
+            guard()
+            if pyperclip.paste()!=value:
+                raise FieldVerificationError("Clipboard changed during command retry. No Enter sent.")
+            hotkey("ctrl","v")
+            time.sleep(.45)
+    raise FieldVerificationError("SAP command replacement could not be verified. No Enter sent.")
+
+
+def _command_shape(rect,guard):
+    """Measure a single command independently of the field's insertion point."""
+    guard()
+    ink=_command_ink(rect)
+    guard()
+    width=rect[2]
+    span=int(ink[-1]-ink[0]+1) if len(ink) else 0
+    if span<=max(2,round(rect[3]/8)):
+        return "blank"
+    if span>width*.60:
+        raise FieldVerificationError("Extra text in SAP command box. No Enter sent.")
+    if span>=width*.22 and len(ink)>=width*.11:
+        return "single"
+    return "partial"
+
+
+def _wait_command(rect,guard):
+    """Wait for SAP redraws without reading characters or sending more keys."""
+    stable=0
+    blank=True
+    for _ in range(20):
+        shape=_command_shape(rect,guard)
+        if shape!="blank":
+            blank=False
+        stable=stable+1 if shape=="single" else 0
+        if stable==2:
+            return True
+        time.sleep(.15)
+    if not blank:
+        raise FieldVerificationError("SAP command is partial or changing. No retry or Enter sent.")
+    return False
+
+
+def _command_visible(rect,guard,value):
+    if _wait_command(rect,guard):
+        return
+    # A missed paste is different from an ambiguous or delayed display.
+    # Refocus only the original command box and recheck before keyboard input.
+    guard()
+    if _command_box(screenshot())!=rect:
+        raise FieldVerificationError("SAP command box moved. No retry sent.")
+    guard()
+    click_rect(rect,x_offset=max(3,round(rect[3]*.3)))
+    guard()
+    press("home")
+    time.sleep(.25)
+    if _command_shape(rect,guard)=="blank":
+        time.sleep(.2)
+        if _command_shape(rect,guard)=="blank":
+            logger.warning("SAP command box stayed empty. Typing %s once without clipboard.",value)
+            guard()
+            type_text(value.lower(),interval=.09)
+            time.sleep(.3)
+    if not _wait_command(rect,guard):
+        raise FieldVerificationError("SAP command field is still blank. No Enter sent. Check SAP input focus.")
+
+
+def _settle_navigation(code,guard):
+    """Wait without sending input. The individual handlers still verify each form."""
+    expected={"MM01":"create material (initial screen", "MM02":"change material (initial screen",
+              "MMSC":MMSC_INITIAL_TITLE, "CS01":CS01_INITIAL_TITLE, "CA01":"create routing"}
+    # Avoid classifying the previous transaction's status while SAP repaints.
+    deadline=CONTROL.now()+SETTINGS.screen_timeout
+    red_since=None
+    last_title=None
+    ready_since=None
+    while True:
+        guard()
+        frame=_capture_screen()
+        guard()
+        title=foreground_title()[1]
+        if title!=last_title:
+            logger.info("%s after Enter · SAP window %r",code,title)
+            last_title=title
+            ready_since=None
+        current=normalize(title)
+        patch=_status_patch(frame,SAP_WINDOW)
+        now=CONTROL.now()
+        if patch and patch[0]=="red":
+            ready_since=None
+            if red_since is None:
+                red_since=now
+            if now-red_since>=1.5 or now>=deadline:
+                detail="Red SAP status could not be read"
+                if ACTIVE_STATUS is not None:
+                    # A repeated message can have identical pixels to the baseline.
+                    ACTIVE_STATUS.previous=None
+                    ACTIVE_STATUS.observe(frame)
+                    if ACTIVE_STATUS.kind=="red":
+                        detail=ACTIVE_STATUS.text
+                raise FieldVerificationError(
+                    f"{code} opening blocked on '{title}': {detail}. "
+                    "Check SAP before restarting. No material data entered for this command.")
+        else:
+            red_since=None
+            target=expected[code] in current
+            other=any(label in current for label in expected.values()) or "sap easy access" in current
+            if target or not other:
+                if ready_since is None:
+                    ready_since=now
+                if now-ready_since >= (.35 if target else .85):
+                    logger.info("%s navigation · %s · checking screen layout",code,title)
+                    return
+            else:
+                ready_since=None
+            if now>=deadline:
+                raise FieldVerificationError(f"{code} initial screen not confirmed. Active window '{title}'. No further input sent.")
+        time.sleep(.15)
+
+
+def _restore_input_window(hwnd,name):
+    """Return only from SAP's own suggestion list to the original input window."""
+    CONTROL.checkpoint()
+    active,title=foreground_title()
+    if active==hwnd:
+        return
+    if title.strip().casefold()!="typeaheadpopup":
+        raise FieldVerificationError(f"{name}: input window changed. No more keys sent.")
+    pid=ctypes.c_ulong()
+    owner_pid=ctypes.c_ulong()
+    thread=user32.GetWindowThreadProcessId(active,ctypes.byref(pid))
+    owner_thread=user32.GetWindowThreadProcessId(hwnd,ctypes.byref(owner_pid))
+    if (not thread or not owner_thread or not pid.value or pid.value!=owner_pid.value
+            or (thread!=owner_thread and user32.GetWindow(active,4)!=hwnd)):
+        raise FieldVerificationError(f"{name}: suggestion window does not match the SAP session.")
+    # Do not use Escape or Enter here. They can cancel the transaction or accept a suggestion.
+    if foreground_title()[0]==active:
+        logger.info("%s: restoring SAP focus from TypeAheadPopup.",name)
+        user32.SetForegroundWindow(hwnd)
+    for _ in range(12):
+        CONTROL.checkpoint()
+        current=foreground_title()[0]
+        if current==hwnd:
+            return
+        if current!=active:
+            break
+        time.sleep(.08)
+    raise FieldVerificationError(f"{name}: SAP suggestion window still active. No more keys sent.")
+
+
+def paste_sap_value(value, name, *, command=False, rect=None):
     """Replace the current field in one paste, without exposing partial prefixes."""
-    if not value or any(c in value for c in "\r\n\t"):
+    if not value or not value.strip() or re.search(r"[\x00-\x1f\x7f]",value):
         raise ValueError(f"{name}: expected one nonempty field value.")
     EVENTS.emit("step",text="Pasting "+name)
+    input_hwnd=foreground_title()[0] if not command else None
+    if not command and (not input_hwnd or SAP_WINDOW is None or not sap_in_front(SAP_WINDOW)):
+        raise FieldVerificationError(f"{name}: SAP input window unavailable.")
     def guard():
         CONTROL.checkpoint()
+        if not command:
+            _restore_input_window(input_hwnd,name)
+        if command and (SAP_WINDOW is None or foreground_title()[0]!=SAP_WINDOW._hWnd):
+            raise FieldVerificationError("SAP command window lost focus. Further input cancelled.")
         if SAP_WINDOW is not None and not sap_in_front(SAP_WINDOW):
-            raise RuntimeError(f"SAP lost focus while entering {name}.")
+            raise FieldVerificationError(f"SAP lost focus while entering {name}.")
     guard()
     previous = pyperclip.paste()
     try:
+        if command:
+            if not re.fullmatch(r"/n(?:MM01|MMSC|CS01|CA01|MM02)",value,re.I):
+                raise FieldVerificationError(f"Unexpected transaction {value!r}. No entry sent.")
+            logger.info("Opening %s from SAP window %r",value,foreground_title()[1])
+            command_rect,occupied=_select_command(guard)
+            guard()
+            if foreground_title()[0]!=SAP_WINDOW._hWnd:
+                raise FieldVerificationError("SAP command lost focus before paste.")
+            time.sleep(.12)
+        else:
+            if rect is None:
+                raise FieldVerificationError("Missing input field for "+name)
+            click_rect(rect,x_offset=min(20,rect[2]//2))
+            guard()
+            hotkey("ctrl", "a")
+            time.sleep(.15)
+            CONTROL.checkpoint()
+            if foreground_title()[0] != input_hwnd:
+                raise FieldVerificationError(f"{name}: SAP lost focus during Ctrl+A. No paste sent.")
+        # SAP can copy selected text automatically. Stage the new value last.
+        guard()
         pyperclip.copy(value)
         guard()
-        press("end")
-        hotkey("shift", "home")
-        guard()
         if pyperclip.paste() != value:
-            raise RuntimeError(f"Clipboard changed before pasting {name}.")
+            raise FieldVerificationError(f"Clipboard changed before pasting {name}.")
         hotkey("ctrl", "v")
-        time.sleep(.12)
+        # Keep the clipboard intact while a remote SAP session consumes Ctrl+V.
+        time.sleep(.45 if command else .25)
         guard()
         if command:
-            logger.info("Pasted transaction %s; pressing Enter.", value)
-            press("enter")
-        else:
-            copied = read_selected_value() if readback else ""
+            if occupied:
+                _check_replaced_command(command_rect,guard,value)
+            _command_visible(command_rect,guard,value)
             guard()
-            if copied and copied.upper()!=value.upper():
-                raise RuntimeError(f"{name}: SAP copied {copied!r}, expected {value!r}. No retry.")
-            # Leave the field promptly so suggestions cannot cover the next field.
+            logger.info("Command visible for %s. Pressing Enter once.",value)
+            press("enter")
+            time.sleep(.4)
+            _settle_navigation(value[2:].upper(),guard)
+            if value.upper()=="/NMM01":
+                # With MM01 already open, the title alone cannot prove Enter worked.
+                deadline=CONTROL.now()+SETTINGS.screen_timeout
+                while _command_shape(command_rect,guard)!="blank":
+                    if CONTROL.now()>=deadline:
+                        raise FieldVerificationError("SAP did not clear /nMM01. No material entered.")
+                    time.sleep(.2)
+                logger.info("SAP cleared /nMM01. Verifying the fresh initial screen.")
+        else:
+            logger.debug("%s pasted once. Moving focus with Tab.",name)
             press("tab")
-            logger.debug("%s pasted; moved focus with Tab before OCR.", name)
-        time.sleep(.23 if readback else .35)
-        if readback and not command:
-            return copied
+        time.sleep(.35)
     finally:
         pyperclip.copy(previous)
 
 
 def set_text_field(labels, value, copy_from=False, kind="identifier", rect=None, name=None, paste=False):
-    """Type a value into the box beside a label and verify it by OCR.
-
-    kind: 'identifier' (codes/numbers), 'text' (free text such as the
-    description) or 'short' (1-3 characters such as a unit, where OCR is
-    unreliable so a mismatch is only reported, not fatal).
-    rect: box already located on a previous screen OCR (saves a full pass)."""
+    """Locate the input and paste once."""
     if rect is None:
         image, _, lines = capture_ocr()
         label, rect = locate_field(image, lines, labels, copy_from=copy_from)
         name = name or label["text"]
     name = name or labels[0]
-    ocr_kind = "identifier" if kind == "short" else kind
-
-    if paste:
-        click_rect(rect,x_offset=min(20,rect[2]//2))
-        copied=paste_sap_value(value,name,readback=True)
-        frame=screenshot()
-        stamp=field_signature(frame,rect)
-        if not copied:
-            ok,seen=exact_field(frame,rect,value)
-            if not ok:
-                raise RuntimeError(f"{name}: no clipboard readback. Expected {value!r}, OCR {seen!r}. Check SAP.")
-        if stamp.sum()<4:
-            raise RuntimeError(f"{name}: field appears blank after paste.")
-        logger.info("%s verified by %s: %s",name,"SAP copy" if copied else "exact OCR",value)
-        return stamp
-
-    ocr_value = ""
-    for attempt in range(1, 4):
-        click_rect(rect, x_offset=min(20, rect[2] // 2))
-        clear_field()
-        type_text(value, interval=0.03)
-        time.sleep(0.25)
-
-        ocr_value, ok = verify_rect(rect, value, ocr_kind)
-        if name in ("Material", "Copy from Material") and ocr_value.strip().upper() != value.upper():
-            # A second OCR pass on the current field can resolve the leading 5/9 misread.
-            ok, ocr_value = exact_field(screenshot(), rect, value)
-        if ok:
-            logger.info(f"{name}: entered {value} (verified by OCR as {ocr_value!r}).")
-            return
-        if kind == "short":
-            logger.info(f"{name}: entered {value} (OCR read {ocr_value!r}; short value, not re-typed).")
-            return
-        logger.warning(f"{name}: attempt {attempt} not verified (OCR {ocr_value!r}); retrying.")
-
-    raise RuntimeError(
-        f"Verification failed for {name!r}: expected {value!r}, OCR read {ocr_value!r}."
-    )
+    paste_sap_value(value,name,rect=rect)
 
 
 def find_dropdown_entry(lines, rect, target):
@@ -1200,7 +2355,7 @@ def select_dropdown(name, rect, target, material_rect, tabs):
 
     actual, ok = dropdown_matches(rect, target)
     if not ok:
-        raise RuntimeError(f"{name}: expected {target!r} but the field shows {actual!r}.")
+        raise FieldVerificationError(f"{name}: expected {target!r} but the field shows {actual!r}.")
     logger.info(f"{name}: selected {target} (list).")
 
 
@@ -1283,7 +2438,7 @@ def wait_for_initial_screen(sap):
         except RuntimeError as error:
             last_error = str(error)
         time.sleep(0.3)
-    raise TimeoutError(f"MM01 fields were not ready; no fields were entered. Last check: {last_error}")
+    raise SapScreenTimeout(f"MM01 fields were not ready; no fields were entered. Last check: {last_error}")
 
 
 def wait_for_state(expected, description):
@@ -1295,7 +2450,7 @@ def wait_for_state(expected, description):
         if state in expected:
             return state, image, lines
         time.sleep(0.3)
-    raise TimeoutError(f"SAP did not show {description} within {SETTINGS.screen_timeout}s; stopping.")
+    raise SapScreenTimeout(f"SAP did not show {description} within {SETTINGS.screen_timeout}s.")
 
 
 def status_bar_text(image, lines):
@@ -1318,42 +2473,9 @@ def find_enter_button(image):
     return None
 
 
-def press_enter_until(expected, description, max_presses=4, focus_rect=None):
-    """Press Enter; if SAP stays on the initial screen (e.g. a status-bar
-    warning such as 'Material type ... copied from master record'), press
-    Enter again until one of the expected states appears. If a press has no
-    visible effect at all, click SAP's green check button instead."""
-    if focus_rect:
-        # Make sure the keyboard focus is inside the SAP form before Enter.
-        click_rect(focus_rect, x_offset=min(20, focus_rect[2] // 2))
-        press("end")
-    previous_status = None
-    for attempt in range(1, max_presses + 1):
-        use_button = attempt > 1 and previous_status == ""
-        if use_button:
-            image = screenshot()
-            button = find_enter_button(image)
-            if button:
-                logger.info("Enter key had no effect; clicking the green check button instead.")
-                click(*button)
-            else:
-                press("enter")
-        else:
-            press("enter")
-        deadline = CONTROL.now() + 6
-        while CONTROL.now() < deadline:
-            image, _, lines = capture_ocr()
-            state = detect_state(lines)
-            if state in expected:
-                return state, image, lines
-            time.sleep(0.2)
-        if not find_line_containing(lines, SCREEN_TITLE):
-            raise RuntimeError(f"Unexpected SAP screen while waiting for {description}.")
-        status = status_bar_text(image, lines)
-        previous_status = "" if similarity(status, "SAP") >= 0.6 or not status else status
-        _, fg = foreground_title()
-        logger.info(f"Still on the initial screen (status: {status!r}, foreground {fg!r}); trying again.")
-    raise TimeoutError(f"SAP did not show {description} after {max_presses} Enter presses; stopping.")
+def press_enter_until(expected,description):
+    press("enter")
+    return wait_for_state(expected,description)
 
 
 # ---------------------------------------------------------------------------
@@ -1375,16 +2497,21 @@ def configure_tesseract():
 
 
 def open_mm01(sap):
-    """Open MM01 and return the located initial-screen field boxes."""
+    """Always start /nMM01, even when the current title already matches."""
     ensure_sap_active(sap)
     dismiss_popups()
     hotkey("ctrl", "/")
     time.sleep(0.2)
     paste_sap_value("/nMM01","transaction",command=True)
     time.sleep(0.6)
-    # Keep the current stop-on-dialog behavior for unfinished work.
-    dismiss_popups()
-    return wait_for_initial_screen(sap)
+    # Confirm the initial layout before allowing any CSV input.
+    try:
+        dismiss_popups()
+        return wait_for_initial_screen(sap)
+    except FieldVerificationError:
+        raise
+    except (TimeoutError,RuntimeError) as exc:
+        raise FieldVerificationError(f"MM01 initial screen unavailable: {exc}") from exc
 
 
 def wait_for_basic_data_fields():
@@ -1406,7 +2533,107 @@ def wait_for_basic_data_fields():
         except RuntimeError as error:
             last_error = str(error)
         time.sleep(0.3)
-    raise TimeoutError(f"Basic data 1 fields were not ready. Last check: {last_error}")
+    raise SapScreenTimeout(f"Basic data 1 fields were not ready. Last check: {last_error}")
+
+
+def _cell_matches(frame,rect,value,table=False):
+    # A classification cell begins at its first glyph, immediately after the grid.
+    x,y,w,h=rect
+    crop=frame.crop((x if table else x+2,y+2,x+w-2,y+h-2)).convert("L")
+    pixels=np.asarray(crop)
+    if not pixels.size or (pixels<145).sum()<4:
+        return False
+    crop=cv2.resize(pixels,None,fx=4,fy=4,interpolation=cv2.INTER_CUBIC)
+    crop=cv2.copyMakeBorder(crop,12,12,12,12,cv2.BORDER_CONSTANT,value=255)
+    actual=pytesseract.image_to_string(crop,lang="eng",config="--psm 7").strip()
+    return actual.upper()==value.upper()
+
+
+def _mm01_single_entry(rect, value, name, *, weight=False, table=False, unit=False):
+    paste_sap_value(value,name,rect=rect)
+
+
+def _weight_warning(image,sap,*,switching=False):
+    patch=_status_patch(image,sap)
+    if not patch or patch[0] not in (("yellow","blue") if switching else ("yellow",)):
+        return False
+    kind,strip=patch
+    def recognized(text):
+        # The MM02 icon crop can remove "The n" from the left of the message.
+        value=normalize(text)
+        if switching:
+            return bool(re.fullmatch(r"(?:(?:the )?net|et) weight is greater than the gross weight",value))
+        return value=="the net weight is greater than the gross weight"
+    # Only reuse OCR from this exact status image. Never trust a previous row.
+    if (switching and getattr(ACTIVE_STATUS,"previous",None)==(kind,strip.size,strip.tobytes())
+            and recognized(ACTIVE_STATUS.text)):
+        return True
+    for scale,psm in ((3,7),(4,6)):
+        crop=strip.resize((strip.width*scale,strip.height*scale))
+        if scale==4:
+            crop=crop.point(lambda p: 255 if p>165 else 0)
+        try:
+            text=pytesseract.image_to_string(crop,lang="eng",config=f"--psm {psm}",timeout=3)
+        except RuntimeError as error:
+            logger.warning("Weight status OCR failed: %s",error)
+            continue
+        if recognized(text):
+            return True
+    return False
+
+
+def _classification_started(lines,words=None):
+    if words:
+        try:
+            if _class_labels(words,lines):
+                return True
+        except RuntimeError:
+            pass
+    return any(LEVEL3_PATTERN.search(normalize(item["text"])) or
+               LEVEL4_PATTERN.search(normalize(item["text"])) for item in lines)
+
+
+def _weight_transition(row,image,lines,words=None):
+    """Acknowledge only this warning on the current material's Basic Data 1."""
+    sap=SAP_WINDOW
+    material=cell(row,MATERIAL_COLUMN)
+    deadline=CONTROL.now()+SETTINGS.screen_timeout
+    attempts=0
+    while True:
+        if _classification_started(lines,words):
+            return "classification"
+        state=detect_state(lines)
+        if state not in (None,"data screen"):
+            raise RuntimeError(f"Basic Data blocked by {state}. No further Enter sent.")
+        patch=_status_patch(image,sap)
+        if not patch or patch[0] not in ("yellow","red"):
+            return "ok"
+        if patch[0]=="red" or not _weight_warning(image,sap):
+            raise RuntimeError("Unexpected SAP message on Basic Data. No further Enter sent.")
+        title=foreground_title()
+        if (title[0]!=sap._hWnd or not re.search(r"\b(?:create|change)\s+material\s+0*"
+                +re.escape(material)+r"(?=\s*\(|$)",title[1],re.I)):
+            raise FieldVerificationError("Weight warning: active material not confirmed.")
+        if attempts>=3 or CONTROL.now()>=deadline:
+            raise RuntimeError("Net weight warning persisted. Check CSV columns C and D. No Save sent.")
+        # Never acknowledge a different message or a view that changed during OCR.
+        live=screenshot()
+        current=_status_patch(live,sap)
+        view=(max(0,sap.left),max(0,sap.top)+165,max(0,sap.left)+850,max(0,sap.top)+225)
+        if (not current or current[0]!="yellow" or current[1].tobytes()!=patch[1].tobytes()
+                or live.crop(view).tobytes()!=image.crop(view).tobytes()
+                or foreground_title()!=title):
+            image,words,lines=capture_ocr()
+            if CONTROL.now()>=deadline:
+                raise RuntimeError("Weight warning screen did not settle.")
+            continue
+        attempts+=1
+        _flag("MM01","Net weight exceeds gross weight. SAP warning acknowledged.")
+        logger.warning("%s: net weight %s exceeds gross %s. Enter %d/3, weights unchanged.",
+                       material,cell(row,NET_WEIGHT_COLUMN),cell(row,GROSS_WEIGHT_COLUMN),attempts)
+        press("enter")
+        time.sleep(.9)
+        image,words,lines=capture_ocr()
 
 
 def fill_basic_data(row):
@@ -1422,46 +2649,136 @@ def fill_basic_data(row):
     if description:
         set_text_field(["Descr."], description, kind="text", rect=rects["description"], name="Descr.")
     if gross:
-        set_text_field(["Gross Weight"], gross, rect=rects["gross"], name="Gross Weight")
+        _mm01_single_entry(rects["gross"], gross, "Gross Weight", weight=True)
     if net:
-        set_text_field(["Net Weight"], net, rect=rects["net"], name="Net Weight")
+        _mm01_single_entry(rects["net"], net, "Net Weight", weight=True)
     if unit:
-        set_text_field(["Unit of Weight"], unit, kind="short", rect=rects["unit"], name="Unit of Weight")
+        _mm01_single_entry(rects["unit"], unit, "Unit of Weight", unit=True)
 
     step("Basic data 1 filled, pressing Enter")
     press("enter")
     time.sleep(1.0)
-    image, _, lines = capture_ocr()
+    image, words, lines = capture_ocr()
     if detect_state(lines) == "error":
         logger.warning(f"SAP error after Basic data 1: {error_message(lines)}")
         return "basic data error"
     status = status_bar_text(image, lines)
     if status:
         logger.info(f"SAP status bar: {status}")
-    return "ok"
+    return _weight_transition(row,image,lines,words)
 
 
-def wait_for_classification_fields():
+def _class_labels(words,lines):
+    """Find both row labels, including split OCR blocks. Ignore trailing cell values."""
+    labels={}
+    for i,pattern in ((3,LEVEL3_PATTERN),(4,LEVEL4_PATTERN)):
+        hits=[line for line in lines if pattern.search(normalize(line["text"]))]
+        if len(hits)==1:
+            labels[i]=hits[0]
+    for first in words:
+        if not re.fullmatch(r"gr[uv]p\w*",normalize(first["text"])):
+            continue
+        cy=first["top"]+first["height"]/2
+        nearby=sorted([w for w in words if first["left"]<=w["left"]<first["left"]+340
+                       and abs(w["top"]+w["height"]/2-cy)<=max(4,first["height"]*.35)],
+                      key=lambda w:w["left"])
+        token=""
+        for w in nearby[:5]:
+            token+=normalize(w["text"]).replace(" ","")
+            match=re.fullmatch(r"gr[uv]p[a-z]+[li1]eve[l1i]([34])",token)
+            if match:
+                i=int(match[1])
+                if i in labels and abs(labels[i]["top"]-first["top"])>10:
+                    raise RuntimeError("Multiple Classification labels detected.")
+                labels[i]=dict(first,width=w["left"]+w["width"]-first["left"])
+                break
+    if not all(i in labels for i in (3,4)):
+        raise RuntimeError("Missing Classification Level "+", ".join(str(i) for i in (3,4) if i not in labels))
+    return labels
+
+
+def _open_class_tab(image,words,lines,row):
+    """One navigation click only on a verified Basic Data view of this material."""
+    sap=SAP_WINDOW
+    handle,title=foreground_title()
+    if not row or handle!=sap._hWnd or not re.search(
+            r"\b(?:create|change)\s+material\s+0*"+re.escape(cell(row,0))+r"(?=\s*\(|$)",title,re.I):
+        return False
+    if detect_state(lines) not in ("data screen",None) or _classification_started(lines,words):
+        return False
+    patch=_status_patch(image,sap)
+    if patch and patch[0] in ("red","yellow"):
+        return False
+    top=max(0,sap.top)
+    left=max(0,sap.left)
+    hits=[w for w in words if normalize(w["text"])=="classification"
+          and top+140<w["top"]<top+420 and left<w["left"]<left+1100]
+    if len(hits)!=1:
+        return False
+    tab=hits[0]
+    cy=tab["top"]+tab["height"]//2
+    cx=tab["left"]+tab["width"]//2
+    if not any("basic data" in normalize(l["text"]) and abs(l["top"]-tab["top"])<20 for l in lines):
+        return False
+    region=(tab["left"],tab["top"],tab["left"]+tab["width"],tab["top"]+tab["height"])
+    fresh=screenshot()
+    if foreground_title()!=(handle,title) or image.crop(region).tobytes()!=fresh.crop(region).tobytes():
+        return False
+    live=_status_patch(fresh,sap)
+    if live and live[0] in ("yellow","red"):
+        return False
+    _flag("MM01","Classification delayed. Selected the verified tab once.")
+    step(f"MM01: selecting Classification at {cx}, {cy}")
+    click(cx,cy)
+    return True
+
+
+def wait_for_classification_fields(row=None):
     """Wait for the Classification screen and return the two 'Grupperiung
     Level' value cells plus the OCR lines of that screen."""
     deadline = CONTROL.now() + SETTINGS.screen_timeout
     last_error = "Classification fields are not visible yet."
+    late_checked=False
+    tab_clicked=False
+    missing_scans=0
     while CONTROL.now() < deadline:
-        image, _, lines = capture_ocr()
+        image, words, lines = capture_ocr()
+        # A slow session may first display the warning after the normal second Enter.
+        if row is not None and not late_checked and not _classification_started(lines,words):
+            patch=_status_patch(image,SAP_WINDOW)
+            if patch and patch[0]=="yellow" and _weight_warning(image,SAP_WINDOW):
+                late_checked=True
+                transition=_weight_transition(row,image,lines,words)
+                if transition=="ok":
+                    press("enter")
+                    time.sleep(.8)
+                continue
+        if detect_state(lines)=="error":
+            raise RuntimeError("SAP Classification error: "+error_message(lines))
         try:
-            if detect_state(lines) == "error":
-                raise RuntimeError(f"SAP error: {error_message(lines)}")
-            level3 = find_label_pattern(lines, LEVEL3_PATTERN, "Grupperiung Level 3")
-            level4 = find_label_pattern(lines, LEVEL4_PATTERN, "Grupperiung Level 4")
-            cells = {"level3": find_table_cell(image, level3), "level4": find_table_cell(image, level4)}
+            labels=_class_labels(words,lines)
+            cells={f"level{i}":find_table_cell(image,labels[i]) for i in (3,4)}
             missing = [name for name, rect in cells.items() if rect is None]
             if missing:
                 raise RuntimeError(f"Value cell not found for {', '.join(missing)}.")
+            a,b=cells["level3"],cells["level4"]
+            if (abs(a[0]-b[0])>6 or abs(a[2]-b[2])>12 or abs(a[1]-b[1])<12
+                    or min(a[2],b[2])<30 or min(a[3],b[3])<12):
+                raise RuntimeError("Classification cell alignment uncertain.")
+            if foreground_title()[0]!=SAP_WINDOW._hWnd:
+                raise FieldVerificationError("Classification lost SAP focus.")
             return cells, lines
+        except FieldVerificationError:
+            raise
         except RuntimeError as error:
             last_error = str(error)
+            missing_scans+=1
+            if missing_scans>=2 and not tab_clicked and not _classification_started(lines,words):
+                tab_clicked=_open_class_tab(image,words,lines,row)
+            if missing_scans in (2,5):
+                logger.info("Classification check %d: %s; active window %r",missing_scans,last_error,foreground_title()[1])
         time.sleep(0.3)
-    raise TimeoutError(f"Classification fields were not ready. Last check: {last_error}")
+    raise SapScreenTimeout(f"Classification unavailable before Save. {last_error}")
 
 
 def click_button_text(text):
@@ -1479,21 +2796,28 @@ def click_button_text(text):
 
 def click_classification_next(lines):
     """Click the 2nd icon of the toolbar under the 'Classification' title."""
-    titles = [
-        line for line in lines
-        if normalize(line["text"]).startswith("classification") and line["left"] < 300 and line["top"] < 250
-    ]
-    if not titles:
-        raise RuntimeError("'Classification' screen title not found; cannot locate the next icon.")
-    title = min(titles, key=lambda line: line["top"])
-    icons = find_toolbar_icons(screenshot(), title)
-    if len(icons) < 2:
-        raise RuntimeError(f"Expected two toolbar icons under 'Classification', found {len(icons)}.")
-    logger.debug("classification toolbar icons: %s", icons)
-    click(*icons[1])
+    frame=screenshot()
+    sap=SAP_WINDOW
+    if sap is None or foreground_title()[0]!=sap._hWnd:
+        raise RuntimeError("Classification is not the active SAP window.")
+    x,y=max(0,sap.left),max(0,sap.top)
+    titles=[line for line in lines if normalize(line["text"]).startswith("classification")
+            and x<=line["left"]<x+320 and y+50<line["top"]<y+260]
+    title_bar=any(y<=line["top"]<y+52 and x<=line["left"]<x+320 and
+                  normalize(line["text"]).endswith("classification") for line in lines)
+    if not titles and not title_bar and "classification" not in normalize(foreground_title()[1]):
+        raise RuntimeError("Cannot verify the Classification screen.")
+    hit=_toolbar_match(frame,(x+10,y+95,190,240),"iVBORw0KGgoAAAANSUhEUgAAABQAAAAWCAAAAADlKuPaAAABXElEQVQYGS3BzWoTUQCG4fc7c5I02HorLtyI0r0XYfypdSWoBak/mAgiZlx4AVJmci9FSy/A6MSfjWvdKNZmZs75RPR5tIrG/JVl/tGXUmsZGR7zn5qSCoE1IczIWKiZUyOwJkV89n1sCzVzagHWJMT0IOKAVqVrQObqZv4x2h9Y6GPpCmG45bYI3ZRgNXMWQFeEa6EtijSlyFqWLAzRIKPJlJi1LFkYYgrtKMH1KTHrfcnCckEf3d0+qb/2o6xmzsIgZanb7V5/+9VvalVSGzsrx7xz+fCeKPThJRWWi53YDdMlvylmay1LVVhpdONiP+4CsT1+pGWpSibmm9s5dt3Wz42jh1rNVducFnvnImdO2iHH+/r0QpVhPdgltNrW0fDOQJ+fjCtlpJxSv3fh8H57Vmpe+QAscJ/unn87S2mg1XOngCTCga6kp3kcst4Fh2BlYKNthx793jr9A8DPs9xmvBVOAAAAAElFTkSuQmCC",.83)
+    if not hit:
+        raise RuntimeError("Classification next arrow not found. No click sent.")
+    score,cx,cy,scale=hit
+    if abs(cx-x-67*scale)>14*scale or abs(cy-y-153*scale)>24*scale:
+        raise RuntimeError("Unexpected Classification toolbar position.")
+    logger.info("Classification next arrow at (%d, %d), match %.2f",cx,cy,score)
+    click(cx,cy)
 
 
-def fill_classification(row):
+def fill_classification(row,*,already_open=False):
     """Basic data 2 -> Enter -> Classification: fill 'Grupperiung Level 3'
     from column J and 'Grupperiung Level 4' from column I, then click the
     next-screen icon. Returns 'error' or 'ok'."""
@@ -1501,14 +2825,15 @@ def fill_classification(row):
     level4 = cell(row, LEVEL4_COLUMN)
     logger.info(f"Classification: Level 3={level3!r} (J)  Level 4={level4!r} (I)")
 
-    step("Basic data 2 shown, pressing Enter for Classification")
-    press("enter")
-    time.sleep(0.8)
-    cells, lines = wait_for_classification_fields()
+    if not already_open:
+        step("Basic data 2 shown, pressing Enter for Classification")
+        press("enter")
+        time.sleep(0.8)
+    cells, lines = wait_for_classification_fields(row)
     if level3:
-        set_text_field(["Grupperiung Level 3"], level3, rect=cells["level3"], name="Grupperiung Level 3")
+        _mm01_single_entry(cells["level3"], level3, "Grupperiung Level 3", table=True)
     if level4:
-        set_text_field(["Grupperiung Level 4"], level4, rect=cells["level4"], name="Grupperiung Level 4")
+        _mm01_single_entry(cells["level4"], level4, "Grupperiung Level 4", table=True)
 
     next_button = (SETTINGS.classification_next or "").strip()
     if next_button:
@@ -1550,7 +2875,7 @@ def wait_for_mrp1_fields():
         except RuntimeError as error:
             last_error = str(error)
         time.sleep(0.3)
-    raise TimeoutError(f"MRP 1 fields were not ready. Last check: {last_error}")
+    raise SapScreenTimeout(f"MRP 1 fields were not ready. Last check: {last_error}")
 
 
 def fill_mrp1(row):
@@ -1629,13 +2954,104 @@ def mm01_material_visible(image, sap, material):
     return exact_field(frame,rect,material)[0]
 
 
-def mm01_confirmation(image,lines,material):
+def _mm01_green_result(text):
+    """Classify the operation only. The material was verified before Yes."""
+    line=" ".join(text.split()).lower()
+    if re.search(r"\b(?:not|no|never|cannot|could|unable|already|failed|failure|errors?|"
+                 r"cancelled|canceled|warnings?|will|must|should|would|can|unsuccessfully|"
+                 r"partially|incomplete|to be|bom|routing|classification|reference|copied|"
+                 r"document|changes|plant|version|view|views)\b",line):
+        return ""
+    match=re.fullmatch(r"material\b.{0,100}?\s(created|saved)(?: successfully)?[.!]?",line)
+    return "Material "+match[1] if match else ""
+
+
+def _reread_status_id(strip,code,material,result):
+    """Second rendering for audit only. Never authorizes a save or a screen action."""
+    if not 8<=strip.height<=100 or strip.width>1600:
+        return ""
+    from PIL import ImageOps
+    # For a simple three-part message, isolate the middle word on real
+    # whitespace. Use the full alphabet, never a whitelist built from the CSV ID.
+    if code in ("MM01","MM02") and re.fullmatch("[A-Za-z0-9_-]+",material):
+        cols=np.flatnonzero((np.asarray(strip.convert("L"))<155).any(axis=0))
+        gaps=[(int(a)+int(b)+1)//2 for a,b in zip(cols,cols[1:]) if b-a>=max(5,round(strip.height*.27))]
+        if len(gaps)==2:
+            part=strip.crop((gaps[0],0,gaps[1],strip.height)).convert("L")
+            zoom=ImageOps.expand(part.resize((part.width*3,part.height*3)),border=14,fill=255)
+            try:
+                read=pytesseract.image_to_string(zoom,lang="eng",timeout=3,
+                    config="--psm 7 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-").strip()
+            except RuntimeError:
+                return ""
+            logger.info("%s isolated status ID OCR: %r",code,read)
+            return read if read.upper()==material.upper() else ""
+    gray=ImageOps.autocontrast(strip.convert("L"))
+    high=gray.resize((gray.width*4,gray.height*4))
+    padded=ImageOps.expand(high.point(lambda x: 255 if x>165 else 0),border=18,fill=255)
+    try:
+        text=pytesseract.image_to_string(padded,lang="eng",timeout=3,
+            config="--psm 7 -c load_system_dawg=0 -c load_freq_dawg=0")
+    except RuntimeError:
+        logger.info("%s optional status ID OCR timed out",code)
+        return ""
+    text=" ".join(text.split())
+    wording=_mm01_green_result(text) if code=="MM01" else _save_wording(code,text)
+    if wording!=result:
+        return ""
+    match=re.search(r"\bmaterial\s+0*"+re.escape(material)+r"(?=[.!]?(?:\s|$))",text,re.I)
+    if not match or _material_issue(code,material,text):
+        return ""
+    return text
+
+
+def _mm01_saved_strip(patch,material):
+    """Accept a new green success only on this transaction's post-Yes frame."""
+    if not patch or patch[0]!="green" or ACTIVE_STATUS is None:
+        return False
+    strip=patch[1]
+    key=("green",strip.size,strip.tobytes())
+    if (ACTIVE_STATUS.kind!="green" or ACTIVE_STATUS.previous!=key
+            or getattr(ACTIVE_STATUS,"before_mm01",None)==key):
+        return False
+    raw=ACTIVE_STATUS.text
+    result=_mm01_green_result(raw)
+    if not result:
+        return False
+    issue=_material_issue("MM01",material,raw)
+    if issue:
+        if _reread_status_id(strip,"MM01",material,result):
+            issue+=" (matched on reread)"
+        _flag("MM01",issue)
+    _confirmed_message(result)
+    logger.info("MM01 %s for CSV row material %s. Green SAP message: %r",result,material,raw)
+    return True
+
+
+def _mm01_fast_confirmation(frame,material):
+    # The native title identifies the return to MM01 without a full-screen OCR pass.
+    hwnd,title=foreground_title()
+    if hwnd!=SAP_WINDOW._hWnd or SCREEN_TITLE not in title.casefold():
+        return False
+    return _mm01_saved_strip(_status_patch(frame,SAP_WINDOW),material)
+
+
+def mm01_confirmation(image,lines,material,*,after_yes=False):
     if detect_state(lines) is not None or not find_line_containing(lines,SCREEN_TITLE):
         return False
+    if foreground_title()[0]!=SAP_WINDOW._hWnd:
+        return False
+    patch=_status_patch(image,SAP_WINDOW)
+    if patch and patch[0] in ("red","yellow"):
+        return False
+    if after_yes:
+        return _mm01_saved_strip(patch,material)
+    # A prior run has no live click context. Require its exact ID on recovery.
     bar=status_bar_text(image,lines)
     if not save_confirmed(bar,"MM01",material):
         bar=cs01_read_bar(image,SAP_WINDOW)
     if save_confirmed(bar,"MM01",material):
+        _confirmed_message(bar)
         logger.info("MM01 confirmed for %s: %s",material,bar)
         return True
     logger.debug("Awaiting MM01 confirmation: %r",bar)
@@ -1647,7 +3063,7 @@ def confirm_mm01_dialog(material, image, lines):
     if detect_state(lines) in ("error","confirm exit") or not sap_in_front(sap):
         raise RuntimeError("Unexpected SAP message. Save not sent.")
     if not mm01_material_visible(image,sap,material):
-        raise RuntimeError(f"Unable to confirm the active MM01 material {material}. No save sent.")
+        raise FieldVerificationError(f"Unable to confirm the active MM01 material {material}. No save sent.")
     handle,title=foreground_title()
     if handle!=sap._hWnd and "last data screen reached" not in normalize(title):
         raise RuntimeError("Unexpected SAP dialog. No save sent.")
@@ -1686,17 +3102,24 @@ def confirm_mm01_dialog(material, image, lines):
     before_sap_save()
     if foreground_title()[0]!=handle:
         raise RuntimeError("SAP focus changed before confirmation.")
+    if ACTIVE_STATUS is not None:
+        prior=_status_patch(image,sap)
+        ACTIVE_STATUS.before_mm01=("green",prior[1].size,prior[1].tobytes()) if prior and prior[0]=="green" else None
     step(f"{material}: MM01 clicking Yes at {point}")
     click(*point)
     deadline=CONTROL.now()+SETTINGS.screen_timeout
     while CONTROL.now()<deadline:
         time.sleep(.25)
+        frame=screenshot()
+        if _mm01_fast_confirmation(frame,material):
+            return "ok"
+        # Keep the original form and popup checks for other SAP layouts.
         frame,_,details=capture_ocr()
         if detect_state(details)=="error":
             raise RuntimeError("MM01 save rejected: "+error_message(details))
-        if mm01_confirmation(frame,details,material):
+        if mm01_confirmation(frame,details,material,after_yes=True):
             return "ok"
-    raise TimeoutError("Yes clicked once. MM01 creation not confirmed. Check SAP before retrying.")
+    raise SaveUnconfirmed(f"Yes clicked once. Verify {material} in SAP. If created, set column M to Done before resuming.")
 
 
 def resume_mm01_save(material):
@@ -1714,6 +3137,9 @@ def save_confirmed(text,transaction,material):
     bar=" ".join(text.lower().split())
     if re.search(r"\b(not|failed|cannot|cancelled|canceled|error|already|unable|will|must|could|never|no changes|to be|can be)\b",bar):
         return False
+    if transaction=="MM01" and " " in material.strip():
+        return bool(re.fullmatch(r"material\s+0*"+re.escape(material.strip().lower())+
+                   r"\s+(?:(?:has been|was|successfully)\s+)*(?:created|saved|changed)(?: successfully)?[.!]?",bar))
     ids = re.findall(r"\bmaterial\s+([a-z0-9_-]*[0-9][a-z0-9_-]*)\b",bar)
     if ids and any(v.lstrip("0")!=material.lower().lstrip("0") for v in ids):
         return False
@@ -1743,74 +3169,85 @@ def finish_material(material,max_presses=12):
         if state=="last screen" or "last data screen reached" in normalize(foreground_title()[1]) or mm01_yes_point(image,SAP_WINDOW):
             return confirm_mm01_dialog(material,image,lines)
         logger.debug("MM01 view %d: %s",attempt,state)
-    raise TimeoutError("MM01 save question not detected.")
+    raise FieldVerificationError("MM01 save question not detected.")
 
 
-def ensure_plant(image, lines):
-    """On the Organizational Levels popup make sure both plant boxes (Plant and
-    the Copy From box on the same row) show the configured plant; type it where
-    the box is empty or shows something else."""
-    plant = (SETTINGS.plant or "").strip()
-    if not plant:
-        raise RuntimeError("Plant is required.")
-    try:
-        label, plant_rect = locate_field(image, lines, ["Plant"], anywhere=True)
-    except RuntimeError as error:
-        raise RuntimeError(f"Organizational Levels: Plant box not found ({error}).") from None
+# Small dialog-relative samples from Organizational Levels. Only the "1400"
+# glyphs and common SAP button/column labels are stored.
+_ORG_BUTTON=(138, 18, 'eJxlll1QW8cVxyMhCQnkOE5x4sGWQBKQtO60nWkf+1AHkAR2PHnpTJ8604emDgYhhEjb6VMfO/2IE2KmsZPpQ6adpOAAxhgJx8Z5yTTtZJyYdBpjGyTde/d7935JYBdsuvdKbmznP5KudM/ZPb8959xdLSVfEpZdV816qTBw3KxW7a9UfeRi29ZDNtuScj4e8rUs03S+VB095GhXHxsmbzTuNjyLqaR1d8fV9vaddOGFlG41VLtj1gx619ZNfQtwYRmGoetCWKZlbRqGDCl/OjIturmpU8us1qpuGNswhS7YHV2OMB0vgwnBbZPVajW7ajljDFPGNk25jv8jSpLqzr26trfThd4UcwM4kxjCNm1j07Y3TScsl2Kbw6HQhGERIc2Oo5Ay1qPjTFQtJx+GG4bIyFuWnMR56VXOdK7XDCa5qvItZ5I+luWCyjFylNQjJPfShT5J0hC/3dHyhMcTLmJe1blgjDNK//jUbUMzoYKZbuhCd1mwcWgMKfFhLrhLi94Oe317Wr6wDHdFfCM+DoASG2YMdL2Ia5hzie9Y6kkV7jDhkty/f/8BSSrN3HVK0ZtdI6ykvRX89m3CHHFGyGCv0CABlGChM+nqTIqVSFYD3aOEMMoIxb9oW+Dc/HEBGW48DjrHVQi7RjHUYmmDAUy5A1DPqLM8IkWXe49tbe/u7kqY3e17gx+mj8qIDZL1jhwmSL1+IK3bAK4Lk2jagQyCoCwDEktHCGEKLY7L0VwFHsqZNhEM48+eydSwnJtxRAyzbOukPYdt0T1UtrUyFGrFJKrAWNOpohuAyDnchS4fS5qNjt3Zvnv0aiqNMXOTzMmGJMEEo1PBAtLe9Af819FgcyDU8+/uFk9g36pW/s4E0Ddio0SSwHiTz9NalnkCV5ombYeEYPbW3uDe/6jRULil+ckmvz/8r1hWqzz38jHvE1lchWIp5G39fqhA3YCLP/npP61qXZuf/GwhmUKQ1UXLneMEY4wW/X+x3gkviJPfXceRDObiPEMk943VW11Dgor2vENCtfYRYTFdolzbnwIOCVZPBxfQcOJLNTEqNDU2BClIZITa7TmDr+y7LGDR9waA6fAFSp1wS69PDiSTyf6+vr7+o0f+sNyfhJBS1+aSyIaA1555RU3kOfwyMoU6fyWgQQQms54lGBsjphL5DVc680yPZxGQD4nGjFMeX8rJCUj80sCftJ1BkVc4Jd0ZgJTYCV7uyQOhdIww9fiPFILmQlcbJG9MJgcGBwbSjgZPrzjVoXVhh0TIdvr0QO7ztkkTadEz65GTFRXBPzUHmlqWSWIc6bBzgimxvIBdeYoF5UjmGtPfB/xP3ryx/7Qp8DenKgcziCvRMYQq8Qwtd2QJUrrz8FrbazJLy76Ljer8fWZ6embm3MzMzPTs3Lsrg8cYc1tZkpRi44TL62Lgzx8FW5uamwPDt7tkE29E2oqkuPeyFsmoqHwwizciY6wSHQEKwVQ+PhTI1Sx6hlcCHm9gjzdbPpiBLglW4rKpJAlUYjm4Gn4bYK3gXaiTXJ5999ys5JiWOjc7u+TkpEGCSvE8pRxrU3tvrLZNmYhTHcSzEK4EFww+712E8RxmWscEV+MTOkjkCBJOUQnhAOC1A6l/dEzZ8hvceJAToiRGSSXqkLRn8Y22UzInl/yL9eqszM3+bWCgXp3e1PzcC32q+oBkPTZBBYdq268VEjnJDcxEKTGm4WLzBUEuei+BziwgSiRHKh3jVIllkSafYYrJFqIcfBEeLfVkBRIIlw5loHBIqJrIYKUjy4nybIaWuvPEoFdbLtVJ5uenF/uSx1P9sm3TyaW5/iSADRK41jNmQnEplJK1fz28gMnZC7fiw1r508iIoj4fKoATh9fBQNPLRH12DCtj31NKBAIMCsHPOWNHfNfh1J4PdDy1oA4dvqlWTzy/BjcO5SiM5xlBiVdLINe6Cq497Zl3o9HfXSy+38vk4VWTR1PqvfMP9Qla6wx7/J7WK1wBEJ9t8TX94EY5Oo4YvhL0h37rL6BytKVptmdErMdf1aHSEdh/S8bAlWNBb3PzcyXMwGuBptC3AKIJ377PlETg6Y+jQ4bWflJTNjqzsjtysq/fD/y1TnL8nbPFlLV5b3d35679w+mVr/qEEIR0DLGAQFM4RValIrjcbA0onwHT1uRdQiDWoTB0uUlSBNWKIRuFOCcfZ3Lb0QTmSDYlYkJRoNxYOavIjZ45mxRmG0gxFA0Un1qrk3zwYnoyZd3Z3tn575aRXCnI6oBGTpgAnGCFYVLSidxDkKYoCCiyqFgQJOsmLIQlKGUKQkQWlUpXYCtaRVcJ0DRVtg0AgAlulnUVyMJJmLLBnFMCYciN80MVVjr8c1kDp0/e6+t/86g8mp2/C2Lww+KRXgLwYyKP6TEz+podPWL+mt1ZqITGi0GfzzsOrXrH/g+VCjsS')
+_ORG_COPY=(87, 18, 'eJxlk9tvG0UUxnFsJ3ZNnNQxceykQn0DhQdAEeWBlz6goj7wF1BQSULbXJyIviCRSDQqIEFJKpBAqmhLUi6FSrRBCokqobZCJL7s7lzPzOytTeg/wlnbm0L4JGt95vI733yz63mokO7tBfqxdF3jtn8tmc5/E8t/6Bu15z9y/yuciSj+v6S10VqFnpK+57c5xrhP4CamRoW3t+t7OlQHekczB7AKZTzlPQxAwf5+E6M6dUwBEH5odveX7R8kAh/EKnM93ZPMZlajZW2zxsSBRD6w0sZVbqE7kejOjf5lzL5VczAEt42FwJDTiRVX/X3lecv4gdRKct8PpcZkVABe5GM3lL4LdHhOyUihR12tA1dJTysB2DvwvVCrYDdkWPieq0B636Q/RYr2XO0ZbUBK8oiADcQTjpaYPTBJlefKGKtc0MD9PTDSC6R8LIxCDDCQgVASlKsxAS5PjjVNCEqD1BdSma556lmFuY/T6dEmO35CcCFOv2CJALGVjtsj55fS+Qfyk1yia4YFpDT1avap0QfHU6lpEOgKsIfWdzNnOAQqDKRZzK3BvacnpXMkPVXnr79Bvs4TQmjxcwBfCxKHMNg1r0F/lL2h7xTek9ZQz2fWWjp7S2/1LmOqCEays9E3o1kNhBBWeU5Q+4P+HV6YDZTzU+8PTvkcc3/sbuBLBdSuJHLJTOJEfWhGcscZma1rWMjW1HCVwc7wFLBmZVa0qFIKcndwXkofqWIz/yU1sHroO3to0gD5pfeSOvVKjZ56U+BdK+70j4uwWbc5YhnZHFjGe/s2v+oUZ59guWwLrDvd50CQCHs7e436Zj1zuT78LhNsve+Suln8dWtkzSfKALOHJx0jJbfLiA2vJ3/GC97MX24enuVtbKNSFR0sBTL2cn0XOF7NVn6FabiWW7PKkzaTG/nviXVsfmHUNg2OtHpxSgohSQ3dUv57/wq6vdp7gwzE2GY5xoqGZ32Y+spo7hDbrlQJdS4m7zWHqhjRUmGbiaUXX/pCcIcJxJaqQDiqNAdM0Mo0UbBQbNj9M1Rul3HOGjnbwTIBzHoruSxcdnXMXuy5Rf7on7ZrQ6+p5kZuwqfNjZ7++5xQPAuznp1QEZUdnVCsARcP3RbrmfN2rfS+8qxobKdUNZ0QpACfXsmku1K536i32JVKVZm0Bo8lUtmzlgTZeOekZo5gyHUOj1PJGeeFcSalKy4k+7qq3KkdnXL4n4UJIpz8RBwCxxyoZygH/Hp8abGAU4cMvM0UZ4Raza1nbgaMoV8hKOFMiMguw10EiI3mBdvGdYTgFbcWxWYxB3lAnBXP4AyliFh87j7DJ2Wt43MRuUWuaNU8en9kq1Ws1ghuFuJ/WEpK83iOFhaTbgUa4RjaZO0naw3w6NOOse3Gbd4/h3lWhQ==')
+_ORG_1400=(38, 16, 'eJwtUr9rlEEQvTMJ2KmdhYVgcRptbPyFjRZWAU8I2CT4u7A4hDQxGjCYzn/gAhJB0UOxsrNKIIQzWNjYySEEIphcEZO779vdmXkzzl5uYWH32/fmvXnzBTEzhqmyBoNfjEzEoAoFR3/eF5B/TmqmpqKSIdEIhqR+d9JwgwcYEwKLaXSSKFNmeb28HYdvNxYzaICfOrLlz0Dr0sjDwgUhS+cP34+pvNL8Mu+iziD9MF7rugxevzPuPHCTaH5U/J6CM9ZeZWlX2Dq+MUDtTeyFqPWfrPFWIYLbbTZtz2X3puXNF1TrsmLzcWL0GssJmw2Jmp68TWxfJ7M/w9KFQk53BdKueSf92UWS9asBZX/mpfewUkd23Dn5neXMDou0L8ouyqfzzKuXo1Lv+ULIKHY9aY1Wq5VDR/+Afl2LkGKmGbVz3aJy41NUrNRJd43Z2/x37q9XTWe3mYvJH9F64ztUpumNmGuRp+jl3PKpbYJYazba+3uefXizQGg+knhibMTX55iDnRgdO9ZlH8ZctXK376lr+axauZM4MecBUG6TSYQO5gA/I59C7l4tkS9P2Tj/HILgzm0/BzhcEM2jdZIwAhsP6rjHIUEPxmt9s/+bFwi/')
 
-    # The Copy From box sits on the Plant row, under the "Copy From" header.
-    copy_rect = None
-    header = find_line_containing(lines, "copy from")
-    candidates = [line for line in lines if normalize(line["text"]) == "copy from" and line["top"] < label["top"]]
-    header = min(candidates, key=lambda line: label["top"] - line["top"]) if candidates else header
-    anchors = []
-    if header and header["top"] < label["top"]:
-        anchors.append({"left": header["left"] - 24, "width": 0, "top": label["top"], "height": label["height"]})
-    anchors.append({"left": plant_rect[0] + plant_rect[2] + 60, "width": 0, "top": label["top"], "height": label["height"]})
-    for anchor in anchors:
-        rect = find_field_rect_by_border(image, anchor)
-        if rect and rect[0] > plant_rect[0] + plant_rect[2]:
-            copy_rect = rect
-            break
-    if copy_rect is None:
-        raise RuntimeError("Organizational Levels: 'Copy From' plant box not found.")
 
-    for name, rect in (("Plant", plant_rect), ("Copy From plant", copy_rect)):
-        current, score = read_field_best(image, rect, "identifier", plant)
-        if score >= verify_threshold("identifier"):
-            logger.info(f"{name}: already {plant}.")
+def _org_similarity(frame,anchor,x,y,sample):
+    import base64,zlib
+    w,h,encoded=sample
+    ref=np.frombuffer(zlib.decompress(base64.b64decode(encoded)),np.uint8).astype(float)
+    tile=pv_crop(frame,anchor,(x,y,w,h)).convert("L").resize((w,h))
+    seen=np.asarray(tile,dtype=float).ravel()
+    ref-=ref.mean()
+    seen-=seen.mean()
+    return float(ref@seen)/max(1.,float(np.linalg.norm(ref)*np.linalg.norm(seen)))
+
+
+def org_layout(frame,anchor,code):
+    if code not in ("MM01","MM02"):
+        raise ValueError("Unknown organizational dialog.")
+    y=291 if code=="MM01" else 210
+    if _org_similarity(frame,anchor,561,y-9,_ORG_BUTTON)<.67:
+        raise FieldVerificationError(f"{code} Organizational Levels: Default Setting button not located.")
+    fields=[("Plant",(225,70,49,25))]
+    if code=="MM01":
+        if _org_similarity(frame,anchor,572,45,_ORG_COPY)<.70:
+            raise FieldVerificationError("MM01 Copy From column not located.")
+        fields.append(("Copy From Plant",(575,70,49,25)))
+    return fields,(630,y,1,1)
+
+
+def check_org_defaults(sap,code):
+    """Confirm the current organizational fields without changing plant."""
+    frame,anchor=mm02_wait(sap,"org")
+    fields,_=org_layout(frame,anchor,code)
+    for label,rect in fields:
+        x,y,_,_=rect
+        # Exclude the cursor just before the first digit. Compare every digit.
+        if SETTINGS.plant=="1400" and _org_similarity(frame,anchor,x+6,y+4,_ORG_1400)>=.93:
             continue
-        logger.info(f"{name}: shows {current!r}; entering {plant}.")
-        set_text_field([name], plant, rect=rect, name=name)
+        if not exact_field(frame,cs01_rect(anchor,rect),SETTINGS.plant)[0]:
+            raise FieldVerificationError(f"{code} {label} default is missing or differs from {SETTINGS.plant}. Run SAP Check and Setup.")
+    mm02_recheck(sap,"org",anchor)
+    logger.info("%s verified plant %s in %d field(s). No paste.",code,SETTINGS.plant,len(fields))
+    return anchor
+
+
+def continue_org(sap,code,setup):
+    """Resume at the verified dialog left by setup or the normal views flow."""
+    if setup:
+        if not getattr(setup,"inline_org",False):
+            raise FieldVerificationError("Update defult.py together with main.py before running setup.")
+        org=setup.configure(sap,code)
+        if not org:
+            raise FieldVerificationError(f"{code} setup did not identify Organizational Levels.")
+    else:
+        step(f"{code} · Select View(s), Enter for Organizational Levels")
+        time.sleep(.3)
+        press("enter")
+        org=None
+    anchor=check_org_defaults(sap,code)
+    if setup:
+        if anchor!=org:
+            raise FieldVerificationError(f"{code} Organizational Levels moved. No Enter sent.")
+        setup.record_defaults(code)
+    step(f"{code} · Continuing from Organizational Levels")
+    mm02_recheck(sap,"org",anchor)
+    press("enter")
 
 
 def mm01_paste(rect,value,name):
-    click_rect(rect,x_offset=20)
-    paste_sap_value(value,name)
-    frame=screenshot()
-    stamp=field_signature(frame,rect)
-    if stamp.sum()<4:
-        raise RuntimeError(f"{name} is blank after paste.")
-    # Tight crop first to avoid full-width OCR and repeated typing of underscores.
-    gray=cv2.cvtColor(field_crop(frame,rect),cv2.COLOR_RGB2GRAY)
-    bw=cv2.threshold(gray,150,255,cv2.THRESH_BINARY)[1]
-    ink=cv2.findNonZero(255-bw)
-    if ink is None:
-        raise RuntimeError(f"Cannot read {name}.")
-    x,y,w,h=cv2.boundingRect(ink)
-    crop=cv2.resize(bw[y:y+h,x:x+w],None,fx=6,fy=6,interpolation=cv2.INTER_NEAREST)
-    crop=cv2.copyMakeBorder(crop,24,24,24,24,cv2.BORDER_CONSTANT,value=255)
-    chars="0123456789" if value.isdigit() else "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./"
-    actual=pytesseract.image_to_string(crop,lang="eng",config=f"--psm 7 -c tessedit_char_whitelist={chars}").strip()
-    if actual.upper()!=value.upper():
-        ok,seen=exact_field(frame,rect,value)
-        if not ok:
-            raise RuntimeError(f"{name}: expected {value!r}, read {seen!r}. No Enter sent.")
-    logger.info("MM01 %s verified after one paste: %s",name,value)
-    return stamp
+    paste_sap_value(value,name,rect=rect)
 
 
-def process_material(sap, row):
+def process_material(sap, row, *, setup=None):
     """Run one MM01 attempt. Returns 'error', 'basic data error' or 'ok'."""
     material = cell(row, MATERIAL_COLUMN)
     reference = cell(row, REFERENCE_COLUMN)
@@ -1818,7 +3255,7 @@ def process_material(sap, row):
     rects = open_mm01(sap)
 
     step(f"{material}: entering initial screen fields")
-    stamp=mm01_paste(rects["material"],material,"Material")
+    mm01_paste(rects["material"],material,"Material")
     select_dropdown("Industry", rects["industry"], SETTINGS.industry, rects["material"], tabs=1)
     select_dropdown("Material Type", rects["material_type"], SETTINGS.material_type, rects["material"], tabs=2)
 
@@ -1834,38 +3271,31 @@ def process_material(sap, row):
             select_dropdown(name, rects[key], target, rects["material"], tabs=tabs)
 
     mm01_paste(rects["copy_from"],reference,"Copy from Material")
-    if not verify_unchanged(screenshot(),rects["material"],material,stamp):
-        raise RuntimeError("MM01 material changed before Enter.")
-    step(f"{material}: fields verified, Enter for Select View(s)")
-    state, image, lines = press_enter_until(
-        ("select views", "error"), "the Select View(s) popup"
-    )
-    if state == "error":
-        logger.warning(f"SAP error: {error_message(lines)}")
-        return "error"
-
-    step(f"{material}: Select View(s) shown, Enter for Organizational Levels")
-    time.sleep(0.3)
-    press("enter")
-    state, image, lines = wait_for_state(("organizational levels", "error"), "the Organizational Levels popup")
-    if state == "error":
-        logger.warning(f"SAP error: {error_message(lines)}")
-        return "error"
-
-    step(f"{material}: Organizational Levels shown, checking Plant")
-    ensure_plant(image, lines)
-    step(f"{material}: Organizational Levels, Enter")
-    press("enter")
+    if ACTIVE_STATUS is not None:
+        ACTIVE_STATUS.mm01_pending=True
+    step(f"{material}: fields entered, Enter for Select View(s)")
+    if setup:
+        press("enter")
+    else:
+        state, image, lines = press_enter_until(
+            ("select views", "error"), "the Select View(s) popup"
+        )
+        if state == "error":
+            logger.warning(f"SAP error: {error_message(lines)}")
+            return "error"
+    continue_org(sap,"MM01",setup)
     state, image, lines = wait_for_state(("data screen", "error"), "the Basic data screen or an error")
     if state == "error":
         logger.warning(f"SAP error: {error_message(lines)}")
         return "error"
+    if ACTIVE_STATUS is not None:
+        ACTIVE_STATUS.mm01_pending=False
     step(f"{material}: Basic data 1 screen reached, filling data")
     result = fill_basic_data(row)
-    if result != "ok":
+    if result not in ("ok","classification"):
         return result
     step(f"{material}: Classification")
-    result = fill_classification(row)
+    result = fill_classification(row,already_open=result=="classification")
     if result != "ok":
         return "basic data error"
     step(f"{material}: MRP 1")
@@ -1901,7 +3331,7 @@ def open_transaction(sap, tcode, title_fragment):
         if find_line_containing(lines, title_fragment):
             return image, lines
         time.sleep(0.3)
-    raise TimeoutError(f"/n{tcode} did not show a screen containing {title_fragment!r}.")
+    raise SapScreenTimeout(f"/n{tcode} did not show a screen containing {title_fragment!r}.")
 
 
 def stor_rows(image, words, count):
@@ -1977,7 +3407,7 @@ def wait_stor_rows(count):
             except RuntimeError as error:
                 reason = str(error)
         time.sleep(0.3)
-    raise TimeoutError(f"{reason}. Check Page Down, existing values and SAP theme.")
+    raise SapScreenTimeout(f"{reason}. Check Page Down, existing values and SAP theme.")
 
 
 # Small toolbar templates from the supplied SAP screenshot, excluding red markup.
@@ -2033,16 +3463,7 @@ def paste_stor_page(sap, chunk, rows):
     image, _, lines = mmsc_screen()
     if detect_state(lines) or not find_line_containing(lines, MMSC_LIST_TITLE):
         raise RuntimeError("Review SAP after location paste.")
-    if len(rows) != len(chunk) or pyperclip.paste().splitlines() != chunk:
-        raise RuntimeError("MMSC paste source or row count changed.")
-    # Blank cells were checked immediately before paste. A caret alone is not text.
-    for j, (x, y, w, h) in enumerate(rows, 1):
-        cell_image = image.crop((x-1, y, x+w+5, y+h)).convert("RGB")
-        pixels = np.asarray(cell_image.convert("L"))[2:-2, 2:-4]
-        ink = pixels < 155
-        if ink.any(axis=0).sum() < 8 or ink.any(axis=1).sum() < 5:
-            raise RuntimeError(f"MMSC Stor row {j} appears empty or incomplete. Check SAP.")
-    logger.info("MMSC confirmed paste source and %d populated Stor rows.", len(chunk))
+    logger.info("MMSC sent one bulk paste for %d locations.",len(chunk))
     return image, lines
 
 
@@ -2075,7 +3496,7 @@ def next_stor_page(sap, count):
                 logger.info("MMSC confirmed %d empty rows after Page Down", count)
                 return blank
         time.sleep(.35)
-    raise TimeoutError("MMSC could not confirm blank rows after Page Down. No further paste or save.")
+    raise SapScreenTimeout("MMSC could not confirm blank rows after Page Down. No further paste or save.")
 
 
 def process_storage_locations(sap, row):
@@ -2096,19 +3517,11 @@ def process_storage_locations(sap, row):
     image, lines = open_transaction(sap, "MMSC", MMSC_INITIAL_TITLE)
     _, material_rect = locate_field(image, lines, ["Material"], anywhere=True)
     _, plant_rect = locate_field(image, lines, ["Plant"], anywhere=True)
-    first=set_text_field(["Material"],material,rect=material_rect,name="MMSC Material",paste=True)
-    second=set_text_field(["Plant"],plant,rect=plant_rect,name="MMSC Plant",paste=True)
-    def inputs_match(frame):
-        return (verify_unchanged(frame,material_rect,material,first) and
-                verify_unchanged(frame,plant_rect,plant,second))
-
-    mmsc_guard(sap)
-    if not inputs_match(screenshot()):
-        raise RuntimeError("MMSC Material or Plant changed or is covered. Check SAP suggestions.")
+    set_text_field(["Material"],material,rect=material_rect,name="MMSC Material",paste=True)
+    set_text_field(["Plant"],plant,rect=plant_rect,name="MMSC Plant",paste=True)
     mmsc_guard(sap)
     press("enter")
     started = CONTROL.now()
-    retried = False
     while CONTROL.now() - started < SETTINGS.screen_timeout:
         image, _, lines = mmsc_screen()
         state = detect_state(lines)
@@ -2117,21 +3530,9 @@ def process_storage_locations(sap, row):
             return "error"
         if not state and find_line_containing(lines, MMSC_LIST_TITLE):
             break
-        # Retry only on the unchanged initial form, never on a list or a warning.
-        if (not retried and CONTROL.now() - started >= 4 and not state
-                and find_line_containing(lines, MMSC_INITIAL_TITLE)
-                and normalize(status_bar_text(image, lines)) in ("", "sap")):
-            retried = True
-            mmsc_guard(sap)
-            fresh = screenshot()
-            button = find_enter_button(fresh)
-            if button and inputs_match(fresh):
-                logger.info("MMSC initial form still visible. Clicking green Enter once.")
-                mmsc_guard(sap)
-                click(*button)
         time.sleep(0.3)
     else:
-        raise TimeoutError("MMSC list did not appear. Check suggestions and the SAP status bar.")
+        raise SapScreenTimeout("MMSC list did not appear. Check suggestions and the SAP status bar.")
 
     pages = [locations[i:i + per_page] for i in range(0, len(locations), per_page)]
     previous_clipboard = pyperclip.paste()
@@ -2198,7 +3599,7 @@ def mmsc_screen_kind(lines,title=""):
 def check_mmsc_after_save(sap,material,old_status):
     deadline=CONTROL.now()+SETTINGS.screen_timeout
     last=""
-    old_success=mmsc_status_result(old_status,material)=="success"
+    old_success=bool(_save_wording("MMSC",old_status)) or mmsc_status_result(old_status,material)=="success"
     time.sleep(.25)
     while CONTROL.now()<deadline:
         mmsc_guard(sap)
@@ -2222,14 +3623,22 @@ def check_mmsc_after_save(sap,material,old_status):
         if text!=last:
             logger.info("MMSC after Save: screen=%r bottom-left=%r",kind,text[:240])
             last=text
+        if (outcome=="success" and re.search(r"\bmaterial\b",text,re.I)
+                and not re.search(r"\bmaterial\s+0*"+re.escape(material)+r"(?=[.!]?(?:\s|$))",text,re.I)):
+            outcome="error"
+        if outcome=="error" and kind and not old_success:
+            recovered=_retry_save_read("MMSC",sap,material,text,frame)
+            if recovered:
+                return recovered
         if outcome=="error":
             raise RuntimeError("MMSC reported a problem after Save: "+text[:200])
         if outcome=="success" and kind and not old_success:
             mmsc_guard(sap)
+            _confirmed_message(text)
             logger.info("MMSC save confirmed for %s: %s",material,text[:200])
             return "ok"
         time.sleep(.25)
-    raise TimeoutError("MMSC save unconfirmed. Verify SAP before retrying.")
+    raise SaveUnconfirmed("MMSC save unconfirmed. Verify SAP before retrying.")
 
 
 def mmsc_previous_result(number,material):
@@ -2278,7 +3687,10 @@ def mmsc_previous_result(number,material):
         if mmsc_status_result(text,material)=="unknown":
             text+=" "+mmsc_bottom_left(frame,SAP_WINDOW,detail=True)
         logger.info("MMSC row %d matched %s; bottom-left=%r",number,file.name,text[:220])
-        return mmsc_status_result(text,material)=="success"
+        if mmsc_status_result(text,material)=="success":
+            _confirmed_message(text)
+            return True
+        return False
     return False
 
 
@@ -2292,15 +3704,22 @@ def recover_mmsc(number,row):
         if not (mmsc_screen_kind(lines,foreground_title()[1]) and not detect_state(lines)
                 and mmsc_status_result(text,material)=="success"
                 and re.search(r"(?<![a-z0-9])0*"+re.escape(material)+r"(?![a-z0-9])",text,re.I)):
-            raise RuntimeError(f"Review save MMSC: verify {material} in SAP. If saved, enter MMSC done in N{number}. No repeat sent.")
+            raise RuntimeError(f"Review save MMSC: verify {material} in SAP. If saved, enter Done in N{number}. No repeat sent.")
+        _confirmed_message(text)
     return "ok"
+
+
+class MaterialPopup(RuntimeError):
+    """Unexpected dialog owned by the selected SAP session."""
 
 
 def cs01_guard(sap):
     CONTROL.checkpoint()
     handle, title = foreground_title()
     if handle != sap._hWnd:
-        raise RuntimeError("CS01 lost focus or a dialog opened. Review SAP.")
+        if session_key(title) and session_key(title)==session_key(sap.title):
+            raise MaterialPopup("CS01 unexpected SAP dialog: "+title)
+        raise FieldVerificationError("CS01 lost session focus. Review SAP.")
     return title
 
 
@@ -2368,6 +3787,448 @@ def cs01_save_button(frame, anchor):
     return point
 
 
+CS_TIMEOUT="Review save CS01 - CS01 Save clicked but no BOM confirmation detected. Verify SAP before rerunning."
+
+
+CS_WARNING="Review save CS01 - CS01 error or warning after Save. Review SAP status."
+
+
+def _cs_returned(frame,sap):
+    # A clean transition permits the following steps, never a fabricated save.
+    if not cs01_anchor(frame,sap,"initial"):
+        return False
+    patch=_status_patch(frame,sap)
+    if patch and patch[0] in ("red","yellow"):
+        raise RuntimeError("CS01 error or warning after Save. Review SAP status.")
+    bar=cs01_read_bar(frame,sap)
+    if re.search(r"\b(no|not|cannot|already|failed|error|cancelled|unable|invalid|warning|denied|missing|must|rejected)\b",bar,re.I):
+        raise RuntimeError("CS01 unexpected status: "+" ".join(bar.split())[:220])
+    return True
+
+
+def _bom_line(frame,sap,material,initial):
+    """Read the entire message independently of color fragments in the text."""
+    from PIL import ImageOps
+    patch=_status_patch(frame,sap)
+    if patch and patch[0] in ("red","yellow"):
+        return ""
+    green=sap_green_status(frame,sap)
+    if not initial and not green:
+        return ""
+    left=max(0,sap.left)
+    end=min(frame.height,sap.top+sap.height)
+    width=min(sap.width,frame.width-left)
+    if width<300 or end<65:
+        return ""
+    # Text starts near x=45 at 100%. Locate the line by its horizontal ink,
+    # excluding the status icon, SAP logo and right-hand client information.
+    band=frame.crop((left+42,end-54,left+min(780,int(width*.46)),end-4)).convert("L")
+    ink=np.asarray(band)<150
+    ys=np.flatnonzero(ink.sum(axis=1)>=9)
+    strips=[]
+    for group in np.split(ys,np.where(np.diff(ys)>3)[0]+1):
+        if not 7<=len(group)<=30:
+            continue
+        y1,y2=max(0,int(group[0])-3),min(band.height,int(group[-1])+4)
+        xs=np.flatnonzero(ink[y1:y2].any(axis=0))
+        if len(xs)<40 or xs[0]>55:
+            continue
+        xs=np.split(xs,np.where(np.diff(xs)>45)[0]+1)[0]
+        strips.append(band.crop((0,y1,min(band.width,int(xs[-1])+4),y2)))
+    if patch:
+        strips.append(patch[1])
+    votes=[]
+    for strip in strips:
+        for scale,threshold in ((3,None),(4,165),(2,128)):
+            CONTROL.checkpoint()
+            probe=ImageOps.expand(strip,6,fill=255)
+            probe=probe.resize((probe.width*scale,probe.height*scale))
+            if threshold:
+                probe=probe.point(lambda p:255 if p>threshold else 0)
+            text=" ".join(pytesseract.image_to_string(probe,lang="eng",config="--psm 7",timeout=3).split())
+            if re.search(r"\b(not|cannot|failed|error|already|cancelled|rejected|unable|invalid|no)\b",text,re.I):
+                return ""
+            if not save_confirmed(text,"CS01",material):
+                continue
+            if not re.search(r"\bmaterial\s*[:#(]*\s*0*"+re.escape(material)+r"(?![\w/-])",text,re.I):
+                continue
+            if "creating bom" in text.lower() and not initial:
+                continue
+            if not re.search(r"\b(created|saved)\b",text,re.I) and not (initial and (green or (patch and patch[0]=="blue"))):
+                continue
+            votes.append(text)
+            if len(votes)>=2:
+                return votes[0]
+    return ""
+
+
+def _review_cs_warning(sap,number,row):
+    """Recover only a matching screenshot plus independent post-click log evidence."""
+    from PIL import Image
+    material=cell(row,0)
+    step(f"Row {number} · Checking previous CS01 warning. No Save will be repeated.")
+    token=re.escape(material)
+    stamps=re.findall(r"\[Check (\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) CS01\] yellow SAP message: "
+                      r"(?:Creati)?ng BOM for material "+token+r"\.?(?= \||$)",cell(row,11),re.I)
+    if not stamps:
+        return "review"
+    day,clock=stamps[-1]
+    date=day.replace("-","")
+    for path in sorted(LOG_DIR.glob("sap_mm01_*.log"),reverse=True):
+        CONTROL.checkpoint()
+        log=path.read_text(encoding="utf-8",errors="replace")
+        if not re.search(r"Settings: csv="+re.escape(Path(SETTINGS.csv_file).name)+r"\s[^\n]*plant="
+                         +re.escape(repr(SETTINGS.plant)),log):
+            continue
+        marker=f"Row {number} material {material}, L-Q="
+        if marker not in log:
+            continue
+        part=re.split(r"\n[^\n]*?INFO\s+Row \d+ material |=== Run finished ===",log.rsplit(marker,1)[1],1)[0]
+        hit=re.search(token+r": CS01 General Item Overview - clicking Save at (\(\d+, \d+\))\s*\n[^\n]*DEBUG\s+click \1",part)
+        if not hit:
+            continue
+        if "Review save CS01 - awaiting SAP confirmation" not in part[:hit.start()]:
+            break
+        rest=part[hit.end():]
+        shot=re.search(r"Screen saved to [^\n]*?(error_row"+str(number)+r"_CS01_"+date+r"_\d{6}_\d+\.png) for diagnosis",rest)
+        if not shot or re.search(r"DEBUG\s+(click|press|hotkey|type) |SAP status \(red\)",rest):
+            break
+        wording=r"(?:Creati)?ng BOM for material "+token+r"\.?\s*$"
+        if not re.search(clock+r" INFO\s+SAP status \(yellow\) "+wording,rest[:shot.start()],re.M|re.I):
+            break
+        if not re.search(r"INFO\s+SAP status \((?:blue|green)\) "+wording,rest[shot.end():],re.M|re.I):
+            break
+        file=LOG_DIR/shot.group(1)
+        if not file.is_file():
+            break
+        with Image.open(file) as raw:
+            frame=raw.convert("RGB")
+        if not cs01_anchor(frame,sap,"initial"):
+            break
+        patch=_status_patch(frame,sap)
+        if patch and patch[0]=="red":
+            break
+        wide=cs01_read_bar(frame,sap)
+        if not (_save_wording("CS01",wide) and save_confirmed(wide,"CS01",material)
+                and re.search(r"\bcreating bom for material\s+0*"+token+r"\.?\s*$",wide,re.I|re.M)):
+            break
+        _confirmed_message("Creating BOM for material "+material)
+        logger.info("CS01 confirmed from %s and original log. No repeat Save.",file.name)
+        return "ok"
+    logger.warning("CS01 evidence insufficient for row %d. Verify in SAP. No repeat Save.",number)
+    return "review"
+
+
+def recover_cs01(sap,number,material):
+    """A prior Save may have succeeded. Never reissue CS01 during recovery."""
+    from PIL import Image
+    step(f"Row {number} · checking previous CS01 evidence without repeating Save")
+    tag=f"Row {number} material "
+    for path in sorted(LOG_DIR.glob("sap_mm01_*.log"),reverse=True):
+        CONTROL.checkpoint()
+        log=path.read_text(encoding="utf-8",errors="replace")
+        if tag not in log:
+            continue
+        part=log.rsplit(tag,1)[1].split("=== Run finished ===",1)[0]
+        if "CS01 General Item Overview - clicking Save at" not in part:
+            continue
+        if not part.startswith(material+", L-Q=") or "plant="+repr(SETTINGS.plant) not in log:
+            break
+        if not re.search(r"Settings: csv="+re.escape(Path(SETTINGS.csv_file).name)+r"\s",log):
+            break
+        click=re.search(re.escape(material)+r": CS01 General Item Overview - clicking Save at (\(\d+, \d+\))\s*\n[^\n]*DEBUG\s+click \1",part)
+        if not click or "Review save CS01 - awaiting SAP confirmation" not in part[:click.start()]:
+            break
+        rest=part[click.end():]
+        shot=re.search(r"Screen saved to [^\n]*?(error_row"+str(number)+r"_CS01_\d{8}_\d{6}_\d+\.png) for diagnosis",rest)
+        if not shot or "TimeoutError: CS01 Save clicked" not in rest or re.search(r"DEBUG\s+(click|press|hotkey|type) ",rest):
+            break
+        file=LOG_DIR/shot.group(1)
+        if not file.is_file() or abs(file.stat().st_mtime-path.stat().st_mtime)>120:
+            break
+        with Image.open(file) as raw:
+            frame=raw.convert("RGB")
+        if not cs01_anchor(frame,sap,"initial"):
+            break
+        if not _cs_returned(frame,sap):
+            break
+        bar=_bom_line(frame,sap,material,True)
+        if bar:
+            logger.info("CS01 row %d verified from %s: %s",number,file.name,bar)
+            _confirmed_message(bar)
+            return "ok"
+        cs01_guard(sap)
+        return "review"
+    raise FieldVerificationError(f"CS01 still unconfirmed for {material}. No Save repeated. Verify BOM in SAP for plant {SETTINGS.plant}, usage Z. Only if confirmed, enter Done in O{number} and resume.")
+
+
+# Fixed-pitch character samples from the SAP CS01 overview, 10 x 14 pixels.
+# Unknown glyphs and different layouts use normal field verification.
+_CS01_GLYPHS = {
+    '7': 'eJwlzbENwjAQBVAkZ5EgBmANpIgZoGMFRkCpaJkASpSCMRiAgoiz7+6fjUM2wIRfveJ//SECVgJWy++UTBldNXPOVb238yoayfyBNjEIXUMDaWml3SnkJNCxr+/jSwCVy5o1KIC8PeKvsLhFTLou1Uf+abP/eNPD9JrNP6lstTiafAEAM3Ab',
+    'N': 'eJwBjABz/+bp6urp6ejo5ufq6urq6eno6Ono7Ovq6unp6Ojn6gIDlefGEggDReu3DTjc6+FsdeTjslBDdO/uaHfg8LJUwSDc5Gpy6uWySOhtVuxkeOztsk3h3hudan3g57JD6e6uLlt86OWySers3kAGb+bsBgEHnezGEH7i6+ns6evl5uzq6Onj5Ojk6ujk6OfjNIthfQ==',
+    '0': 'eJwBjABz/+rl6Onp6+/s6urk6unq7Orn6Orq5emaKQZS4erq6eqInezqx1nr5ujmSd/p8eVRu9zqxmbs6fHjXZjr67Q26Ojr5mtz6emwLe7m5+RlgODnzUDp8OXmZJfn49sb0unj40vB6uDgj3Lg65Be5Ofl5OlqAwVh4uro6e/w6eTo6urq6urj8OTr5+bn6OnqCEpspg==',
+    '8': 'eJwFwTEKwkAQAMBg6Sss7MVKiIIEJK0PSCM+wNovWVjaiWXEgGAnKEHP3bvd273kYmHvDHP0xEKOVQxpYO9ZYJIkRU0mUH6ItCvU6DXzEl+ju4IMTozl9PnrtBynWVqyt7y5Way2Fl2VY0QzrJr3eQ02tsu6cbA4fnA/F9PJZdbrrx5grAqKb40EZA7Ow5cJ/lSYat8=',
+    '9': 'eJx78fT5y5ev374GEq9ePAcS716/evUokZUx8s7Tx89epns/enUx/+qDtw9Vbz1+/HDKvGcPr4JYT/pznr8Fy/YY+r589uZ+Kgdj1ALP50/fvHv5/Nmz1sbnL14+ffX2zQ2FHa+fv7j5+ukZp7kvX7144cXE5H3kxbuXQOuA+PnLJ69ePwc54N2rdy+eAwAeQWpv',
+    '6': 'eJwBjABz/+rq6enr7ujk6ebp6err5uTo6+jp6OXmqT4ACXHm6OvwhjOe6enp6OjssUHg8PLl6enp40uY3OTr6+rp6eEyuWIEDoHp6endLGBy6eaWeevq3xVu4fDr6Ebu5+ltcuPn69xF7efjxxSi5NRPoOTw6ebdPQYNg+jo6Orq6fDj4ujo6Ojp6unp6+Lp6ujoT5hp/Q==',
+    '4': 'eJwNyTsKwkAURmFFxAfYiP1YiSDiHmys3IzLEN2OuAMLyxiLMSLJnczc/85kEgR705ziO46NBWIIkbny8IC0/drtWHtyKHHcqIdQhL/NLiphw8D+kM8TGIPz6pO1RvVdXYv3Ujckp2Gn2+8NnlSRdaB1Wgg1gThbaJEfO9lNRtMX8nYGBpfWMDuyLHXwfx2IaOM=',
+    '2': 'eJwVxrEJwkAUAFCCgi7gAi5gYSUKFmctziHYuIClI9g7hQiCZTSFoGUgwdzdv/9/7vKjLmDyqgdamNECkS0JHbUwnkeDXbt0eOB4sbVFsd9ARveZAHOoTXVZERldon6oM32FGF7TU46IUifjq6dm1XHyDD/TbL1M/eemHKLqdPtRb2RCZgHRsVjxxjEzvDnXf/1ia74=',
+    'D': 'eJx7+RIfUGZgZeRga3n3/OUrrw1P376JrXz68kXo1qfv7z9U2vHyje/uD++fv0quevnCY9vrV09e9RZBWO+fxs6GsF49ddsBYT1uL/j0UpiJiYVZqOfD65fP37x+/frdi5cfXr56AwQv3rx+/BIACz1oVA==',
+    '1': 'eJwtyjESAUEQBdDaqg3kziJ1A8tZBDiDfC+BKlQJlBtIHEEy3dO/e3qNgNys2h/8/4LfebKUFKpm5oPkNN1QUNX7ZLtfUioCcFmRfyUW7das6IHrzDODiw5N5zk/y/E2/3AO+jI/N28LkQk4LiggymM8qqu6akEYovKfvuUHuEpw1w==',
+}
+
+
+def _cs01_pixels(frame,rect,value):
+    """Require a complete, aligned match including blank space after the ID."""
+    import base64,zlib
+    x,y,w,h=rect
+    value=value.upper()
+    if not value or not 23<=h<=28 or any(c not in _CS01_GLYPHS for c in value):
+        return False
+    width=10*len(value)
+    if width+7>w or x<0 or y<0 or x+w>frame.width or y+h>frame.height:
+        return False
+    refs=np.array([np.frombuffer(zlib.decompress(base64.b64decode(_CS01_GLYPHS[c])),np.uint8)
+                   for c in value],dtype=float)
+    refs-=refs.mean(axis=1,keepdims=True)
+    refs/=np.linalg.norm(refs,axis=1,keepdims=True)
+    gray=np.asarray(frame.crop((x,y,x+w,y+h)).convert("L"))
+    for top in (5,4,6,3,7):
+        for left in (5,4,6,3,7):
+            end=left+width
+            if end>w-2:
+                continue
+            band=gray[top:top+14]
+            if (np.any(band[:,2:left]<145) or np.any(band[:,end:w-2]<145)
+                    or np.any(gray[2:top,2:w-2]<145) or np.any(gray[top+14:h-2,2:w-2]<145)):
+                continue
+            cells=band[:,left:end].reshape(14,-1,10).transpose(1,0,2).reshape(-1,140).astype(float)
+            cells-=cells.mean(axis=1,keepdims=True)
+            norms=np.linalg.norm(cells,axis=1)
+            if np.all(norms>100) and np.all((cells*refs).sum(axis=1)/norms>=.96):
+                return True
+    return False
+
+
+class CS01Unverified(RuntimeError):
+    """No Save attempted. Only this row needs review on a stable overview."""
+
+
+def _cs01_boxes(frame,anchor):
+    # Re-locate nearby borders when font scaling shifts the header fields.
+    boxes=[]
+    scale=anchor[2]
+    for spec in ((180,184,409,26),(180,211,49,25)):
+        nominal=cs01_rect(anchor,spec)
+        x,y,w,h=nominal
+        hint=dict(left=x-round(55*scale),width=round(25*scale),top=y,height=h)
+        found=find_field_rect_by_border(frame,hint)
+        if (found and abs(found[0]-x)<=12*scale and abs(found[1]-y)<=7*scale
+                and abs(found[3]-h)<=6*scale and .75*w<=found[2]<=1.25*w):
+            boxes.append((found,True))
+        else:
+            boxes.append((nominal,False))
+    return boxes
+
+
+def _cs01_copy(sap,window,rect,*,select_all=False):
+    """Read only. Do not accept the previous paste source as evidence."""
+    previous=pyperclip.paste()
+    try:
+        if cs01_guard(sap)!=window:
+            raise FieldVerificationError("CS01 changed before field check.")
+        click_rect(rect,x_offset=min(15,rect[2]//2))
+        if cs01_guard(sap)!=window:
+            raise FieldVerificationError("CS01 changed on field selection.")
+        if select_all:
+            # Editable input. Select the entire field rather than using Shift+Home
+            # from a caret that may still be at the start of the material.
+            pyperclip.copy("")
+            if pyperclip.paste():
+                raise FieldVerificationError("Clipboard could not be cleared for CS01.")
+            hotkey("ctrl","a")
+            time.sleep(.12)
+            if cs01_guard(sap)!=window:
+                raise FieldVerificationError("CS01 focus changed during selection.")
+            hotkey("ctrl","c")
+            value=""
+            for _ in range(12):
+                CONTROL.checkpoint()
+                time.sleep(.06)
+                value=pyperclip.paste().strip()
+                if value:
+                    break
+        else:
+            value=read_selected_value()
+        if cs01_guard(sap)!=window:
+            raise FieldVerificationError("CS01 changed while copying the field.")
+        return value
+    finally:
+        pyperclip.copy(previous)
+
+
+def _cs01_header(frame,boxes):
+    return tuple(frame.crop((x+2,y+2,x+w-2,y+h-2)).convert("L").tobytes()
+                 for (x,y,w,h),_ in boxes)
+
+
+def _cs01_same_glyphs(sample,frame,rect,material):
+    """Compare each glyph against the clipboard-verified input from this row only."""
+    if sample is None:
+        return False
+    x,y,w,h=rect
+    if not (23<=h<=28 and 400<=w<=420 and sample.shape==(len(material),16,10)):
+        return False
+    pixels=np.asarray(frame.crop((x,y,x+w,y+h)).convert("L"))
+    def centered(values):
+        data=values.reshape(len(material),-1).astype(float)
+        return data-data.mean(axis=1,keepdims=True)
+    a=centered(sample)
+    best=0.
+    # Both forms use fixed-pitch SAP fields. Border detection may shift the
+    # whole string. Never shift individual characters or accept extra ink.
+    for top in (4,3,5,2,6):
+        for left in (4,3,5,2,6):
+            end=left+10*len(material)
+            if end>w-2 or top+16>h-2:
+                continue
+            if (np.any(pixels[2:h-2,2:left]<130) or np.any(pixels[2:h-2,end:w-2]<130)
+                    or np.any(pixels[2:top,2:w-2]<130) or np.any(pixels[top+16:h-2,2:w-2]<130)):
+                continue
+            cells=pixels[top:top+16,left:end].reshape(16,len(material),10).transpose(1,0,2)
+            b=centered(cells)
+            norms=np.linalg.norm(a,axis=1)*np.linalg.norm(b,axis=1)
+            if np.any(norms==0):
+                continue
+            best=max(best,float(np.min((a*b).sum(axis=1)/norms)))
+            if best>=.97:
+                logger.info("CS01 clipboard-verified material matched every character (%.3f)",best)
+                return True
+    logger.info("CS01 best minimum character match %.3f. Checking field text.",best)
+    return False
+
+
+def _cs01_isolated_field(frame,rect,target,observed):
+    """Check a single OCR disagreement on the same complete, fixed-pitch field."""
+    from PIL import ImageOps
+    observed=observed.strip().upper()
+    if (not re.fullmatch("[A-Z0-9]{5,35}",target) or len(observed)!=len(target)
+            or not observed.isalnum() or not 400<=rect[2]<=420 or not 23<=rect[3]<=28):
+        return False
+    differences=[i for i,c in enumerate(target) if observed[i]!=c]
+    if len(differences)!=1:
+        return False
+    x,y,w,h=rect
+    strip=frame.crop((x+2,y+2,x+w-2,y+h-2)).convert("L")
+    ink=np.asarray(strip)<145
+    end=2+10*len(target)
+    if ink[:,end:].any() or ink[:,:2].any():
+        return False
+    cells=ink[:,2:end].reshape(ink.shape[0],len(target),10)
+    if np.any(cells.sum(axis=(0,2))<5):
+        return False
+    i=differences[0]
+    tile=strip.crop((2+i*10,0,12+i*10,strip.height))
+    # Use the whole alphabet. A 0 is never substituted for Q by rule.
+    tile=ImageOps.autocontrast(tile)
+    bounds=tile.point(lambda p:255 if p<140 else 0).getbbox()
+    if not bounds:
+        return False
+    tile=tile.crop(bounds)
+    for scale,mode in ((6,10),(5,8)):
+        CONTROL.checkpoint()
+        probe=ImageOps.expand(tile.resize((scale*tile.width,scale*tile.height)),border=14,fill=255)
+        try:
+            char=pytesseract.image_to_string(probe,lang="eng",timeout=2,
+                config=f"--psm {mode} -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789").strip()
+        except RuntimeError:
+            return False
+        if char!=target[i]:
+            return False
+    logger.info("CS01 isolated character %d matched twice. Full field length verified.",i+1)
+    return True
+
+
+class _CS01Refresh(Exception):
+    """Discard an obsolete pre-save frame. Never retry a Save."""
+
+
+def _cs01_check_title(sap, expected):
+    # cs01_guard rejects popups and other HWNDs before any retry is considered.
+    current = cs01_guard(sap)
+    if current == expected:
+        return
+    overview = "create material bom: general item overview"
+    if (overview in normalize(current) and
+            (not expected.strip() or CS01_INITIAL_TITLE in normalize(expected)
+             or overview in normalize(expected))):
+        logger.info("CS01 title settled from %r to %r. Rechecking the overview.", expected, current)
+        raise _CS01Refresh
+    raise FieldVerificationError(f"CS01 unexpected title change from {expected!r} to {current!r}. No Save sent.")
+
+
+def _cs01_verify(sap,window,anchor,frame,material,deadline,sample=None):
+    expected=(material,SETTINGS.plant)
+    for attempt in range(1,4):
+        _cs01_check_title(sap, window)
+        boxes=_cs01_boxes(frame,anchor)
+        results=[]
+        missing=[]
+        for label,(rect,located),target in zip(("Material","Plant"),boxes,expected):
+            if label=="Material" and _cs01_same_glyphs(sample,frame,rect,material):
+                ok,seen=True,target
+            elif _cs01_pixels(frame,rect,target):
+                ok,seen=True,target
+                logger.debug("CS01 %s verified by full character comparison",label)
+            else:
+                ok,seen=exact_field(frame,rect,target)
+                if not ok and label=="Material" and anchor[2]==1 and _cs01_isolated_field(frame,rect,target,seen):
+                    ok,seen=True,target
+            logger.info("CS01 check %d %s expected=%r read=%r box=%s",attempt,label,target,seen,rect)
+            if not ok and located and cs01_anchor(frame,sap,"overview")==anchor:
+                # Only click a confirmed field on the same, unchanged overview.
+                live=screenshot()
+                if (cs01_anchor(live,sap,"overview")!=anchor
+                        or _cs01_header(live,boxes)!=_cs01_header(frame,boxes)):
+                    missing.append(label+" changed")
+                    results.append(False)
+                    break
+                copied=_cs01_copy(sap,window,rect)
+                ok=bool(copied) and copied.upper()==target.upper()
+                logger.info("CS01 %s clipboard match=%s",label,ok)
+                if ok:
+                    # Selection can invert a copied field. Keep the new appearance.
+                    selected=screenshot()
+                    if results and _cs01_header(frame,boxes)[0]!=_cs01_header(selected,boxes)[0]:
+                        # Selecting Plant can clear the highlight on Material.
+                        # Re-read that field instead of trusting stale pixels.
+                        results[0]=(_cs01_same_glyphs(sample,selected,boxes[0][0],material)
+                                    or exact_field(selected,boxes[0][0],material)[0])
+                        if not results[0]:
+                            missing.append("Material changed")
+                    frame=selected
+            results.append(ok)
+            if not ok:
+                missing.append(label)
+        latest=screenshot()
+        _cs01_check_title(sap, window)
+        if cs01_anchor(latest,sap,"overview") not in (None,anchor):
+            raise FieldVerificationError("CS01 window changed. No Save sent.")
+        if (all(results) and _cs01_header(latest,boxes)==_cs01_header(frame,boxes)
+                and (cs01_anchor(latest,sap,"overview")==anchor or
+                     "create material bom: general item overview" in normalize(window))):
+            return latest,boxes
+        reason=", ".join(missing) or "unstable header"
+        if attempt==3 or CONTROL.now()>=deadline:
+            break
+        logger.warning("CS01 retrying %s on a fresh screen. No re-entry.",reason)
+        time.sleep(.4*attempt)
+        frame=screenshot()
+    if cs01_anchor(latest,sap,"overview")!=anchor or cs01_guard(sap)!=window:
+        raise FieldVerificationError("CS01 overview unavailable. Check SAP before continuing.")
+    raise CS01Unverified(f"CS01 {reason} not verified after {attempt} checks. No Save sent.")
+
+
 def process_cs01(sap, row):
     material = cell(row, MATERIAL_COLUMN)
     start = CONTROL.now()
@@ -2407,7 +4268,7 @@ def process_cs01(sap, row):
                     break
         time.sleep(.1)
     else:
-        raise TimeoutError("CS01 initial fields not found.")
+        raise SapScreenTimeout("CS01 initial fields not found.")
     mat, plant, usage = fields.values()
     if not (mat[1] < plant[1] < usage[1] and abs(plant[0]-usage[0]) <= 5
             and 12 <= usage[2] <= 45 and usage[2] < plant[2]):
@@ -2416,50 +4277,33 @@ def process_cs01(sap, row):
     # may appear inverted, and a caret can look like an extra digit.
     cs01_guard(sap)
     set_text_field(["Material"], material, rect=mat, name="CS01 Material", paste=True)
+    sample=None
+    if 400<=mat[2]<=420 and material.isalnum():
+        initial_title=cs01_guard(sap)
+        copied=_cs01_copy(sap,initial_title,mat,select_all=True)
+        if not copied:
+            logger.info("CS01 Material clipboard empty. Retrying read once without pasting.")
+            copied=_cs01_copy(sap,initial_title,mat)
+        if copied and copied.upper()!=material.upper():
+            raise CS01Unverified("CS01 initial Material differs from the CSV. No Save sent.")
+        if copied:
+            sample=True
     targets = {"Plant": SETTINGS.plant, "BOM Usage": "Z"}
 
-    def read_defaults():
+    for label,target in targets.items():
         cs01_guard(sap)
-        # Tab past Plant and BOM Usage instead of clicking back into Material.
-        press("tab",presses=2,interval=.09)
-        time.sleep(.15)
-        cs01_guard(sap)
-        frame = screenshot()
-        values = {}
-        for label, expected in targets.items():
-            rect = fields[label]
-            actual, _ = read_field_best(frame, rect, "identifier", expected)
-            actual = actual.strip().upper()
-            if actual != expected:
-                # Only accept an exact match. In particular numeric 2 is not usage Z.
-                gray = cv2.cvtColor(field_crop(frame, rect), cv2.COLOR_RGB2GRAY)
-                clean = cv2.threshold(gray, 155, 255, cv2.THRESH_BINARY)[1]
-                clean = cv2.resize(clean, None, fx=6, fy=6, interpolation=cv2.INTER_NEAREST)
-                clean = cv2.copyMakeBorder(clean,30,30,30,30,cv2.BORDER_CONSTANT,value=255)
-                mode = 10 if label == "BOM Usage" else 7
-                alt = pytesseract.image_to_string(clean, lang="eng",
-                      config=f"--psm {mode} -c tessedit_char_whitelist=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").strip().upper()
-                if alt == expected or not actual:
-                    actual = alt
-            values[label] = actual
-            logger.info("CS01 %s: read %r, expected %s (%s)", label, actual, expected,
-                        "verified" if actual == expected else "needs correction")
-        return values
-
-    for attempt in range(3):
-        values = read_defaults()
-        missing = [k for k in targets if values[k] != targets[k]]
-        if not missing:
-            break
-        if attempt == 2:
-            raise RuntimeError(f"CS01 values not confirmed after two corrections: {values!r}. No Enter or Save.")
-        for label in missing:
-            cs01_guard(sap)
-            logger.info("CS01 %s: pasting %s (attempt %d)", label, targets[label], attempt+1)
-            click_rect(fields[label])
-            cs01_guard(sap)
-            paste_sap_value(targets[label], "CS01 "+label)
+        paste_sap_value(target,"CS01 "+label,rect=fields[label])
     cs01_guard(sap)
+    if 400<=mat[2]<=420 and material.isalnum():
+        source=screenshot()
+        if sample is None:
+            # The editable field and the gray overview have different contrast.
+            # Only learn the glyphs from a positively verified input.
+            ok,seen=exact_field(source,mat,material)
+            if ok or _cs01_isolated_field(source,mat,material,seen):
+                sample=True
+        if sample is True:
+            sample=ca_material_sample(source,(0,0,1),mat,material)
     logger.info("CS01 fields ready in %.2fs",CONTROL.now()-start)
     press("enter")
     deadline = CONTROL.now()+SETTINGS.screen_timeout
@@ -2480,44 +4324,98 @@ def process_cs01(sap, row):
             time.sleep(.1)
             continue
         try:
-            point = cs01_save_button(frame,anchor)
-        except RuntimeError:
+            _cs01_check_title(sap, window)
+            if CS01_INITIAL_TITLE in normalize(window) or not window.strip():
+                # The client area can repaint before Windows updates its caption.
+                time.sleep(.15)
+                continue
+            try:
+                point = cs01_save_button(frame,anchor)
+            except RuntimeError:
+                time.sleep(.15)
+                continue
+            frame,boxes=_cs01_verify(sap,window,anchor,frame,material,deadline,sample)
+            if cs01_success(cs01_read_bar(frame,sap)):
+                raise RuntimeError("Existing BOM confirmation visible before Save. Check SAP.")
+            _cs01_check_title(sap, window)
+            fresh=screenshot()
+            _cs01_check_title(sap, window)
+            if (_cs01_header(fresh,boxes)!=_cs01_header(frame,boxes)
+                    or cs01_save_button(fresh,anchor)!=point):
+                raise FieldVerificationError("CS01 header or Save button changed. No Save sent.")
+            _cs01_check_title(sap, window)
+        except _CS01Refresh:
             time.sleep(.15)
             continue
-        same,shown = exact_field(frame,cs01_rect(anchor,(180,184,409,26)),material)
-        site,_ = read_field_best(frame,cs01_rect(anchor,(180,211,49,25)),"identifier",SETTINGS.plant)
-        if not same or site.strip()!=SETTINGS.plant:
-            raise RuntimeError("CS01 overview material or plant not verified. Save cancelled.")
-        if cs01_success(cs01_read_bar(frame,sap)):
-            raise RuntimeError("Existing BOM confirmation visible before Save. Check SAP.")
-        if cs01_guard(sap)!=window:
-            raise RuntimeError("CS01 changed before Save.")
         before_sap_save()
-        cs01_guard(sap)
+        if cs01_guard(sap)!=window:
+            raise FieldVerificationError("CS01 changed during CSV checkpoint. No Save sent.")
+        final_frame = screenshot()
+        if (cs01_guard(sap)!=window or _cs01_header(final_frame,boxes)!=_cs01_header(frame,boxes)
+                or cs01_save_button(final_frame,anchor)!=point or cs01_guard(sap)!=window):
+            raise FieldVerificationError("CS01 changed during CSV checkpoint. No Save sent.")
         step(f"{material}: CS01 General Item Overview - clicking Save at {point}")
         click(*point)
         break
     else:
-        raise TimeoutError("CS01 General Item Overview or enabled Save not found.")
+        raise SapScreenTimeout("CS01 General Item Overview or enabled Save not found.")
     deadline = CONTROL.now()+SETTINGS.screen_timeout
-    time.sleep(.18)
+    time.sleep(.25)
+    previous=None
+    returned_at=None
+    yellow_since=None
     while CONTROL.now()<deadline:
-        cs01_guard(sap)
-        frame = screenshot()
-        bar = cs01_read_bar(frame,sap)
-        if re.search(r"not saved|not created|cannot be saved|already exists",bar,re.I):
-            raise RuntimeError("CS01 save rejected: "+bar)
-        # "Creating BOM" can be transient. Wait for the initial form or a green status icon.
-        creating="creating bom for material" in " ".join(bar.lower().split())
-        if creating and not re.search(r"\b(created|saved)\b",bar,re.I):
-            if not (cs01_anchor(frame,sap,"initial") or sap_green_status(frame,sap)):
-                time.sleep(.25)
-                continue
-        if save_confirmed(bar,"CS01",material):
+        window=cs01_guard(sap)
+        frame=screenshot()
+        patch=_status_patch(frame,sap)
+        if patch and patch[0]=="red":
+            raise SaveUnconfirmed("CS01 error or warning after Save. Review SAP status.")
+        if patch and patch[0]=="yellow":
+            if yellow_since is None:
+                yellow_since=CONTROL.now()
+                logger.info("CS01 waiting for status color to settle after Save. No input sent.")
+            if CONTROL.now()-yellow_since>=3:
+                raise SaveUnconfirmed("CS01 error or warning after Save. Review SAP status.")
+            previous=returned_at=None
+            time.sleep(.25)
+            continue
+        yellow_since=None
+        initial=bool(cs01_anchor(frame,sap,"initial")) or CS01_INITIAL_TITLE in normalize(window)
+        bottom=min(frame.height,sap.top+sap.height)
+        left=max(0,sap.left)
+        key=(window,initial,frame.crop((left,bottom-60,left+780,bottom)).tobytes())
+        if returned_at is not None and not initial:
+            returned_at=None
+        if initial and key!=previous:
+            returned_at=CONTROL.now() if _cs_returned(frame,sap) else None
+        if returned_at is not None and key==previous and CONTROL.now()-returned_at>=1.5:
+            cs01_guard(sap)
+            return "review"
+        if key==previous:
+            time.sleep(.25)
+            continue
+        previous=key
+        bar=_bom_line(frame,sap,material,initial)
+        if not bar:
+            wide=cs01_read_bar(frame,sap)
+            logger.info("CS01 after Save: screen=%r, status=%r",window,wide[:180])
+            if re.search(r"not saved|not created|cannot be saved|already exists",wide,re.I):
+                raise RuntimeError("CS01 save rejected: "+wide)
+            # Retain the previous explicit save confirmation path for messages
+            # without an ID only on a green, returned CS01 initial screen.
+            if (initial and sap_green_status(frame,sap) and not re.search(r"\bmaterial\b",wide,re.I)
+                    and re.search(r"\b(created|saved)\b",wide,re.I) and save_confirmed(wide,"CS01",material)):
+                bar=wide
+        if not bar and initial and _save_wording("CS01",wide):
+            recovered=_retry_save_read("CS01",sap,material,wide,frame)
+            if recovered:
+                return recovered
+        if bar and cs01_guard(sap)==window:
+            _confirmed_message(bar)
             logger.info("CS01 saved in %.2fs: %s",CONTROL.now()-start,bar)
             return "ok"
-        time.sleep(.2)
-    raise TimeoutError("CS01 Save clicked but no BOM confirmation detected. Verify SAP before rerunning.")
+        time.sleep(.25)
+    raise SaveUnconfirmed("CS01 Save clicked but no BOM confirmation detected. Verify SAP before rerunning.")
 
 
 # CA01: the templates contain labels only. All positions are relative to
@@ -2574,7 +4472,7 @@ def ca_wait(sap,page):
             logger.info("CA01: detected %s screen at %s",page,anchor)
             return frame,anchor
         time.sleep(.2)
-    raise TimeoutError(f"CA01: {page} screen not detected. Check SAP. {cs01_read_bar(frame,sap)[:180]}")
+    raise SapScreenTimeout(f"CA01: {page} screen not detected. Check SAP. {cs01_read_bar(frame,sap)[:180]}")
 
 
 # Individual SAP font samples from the supplied copy and initial screens.
@@ -2622,37 +4520,20 @@ def ca_read(frame,anchor,rect,value,label):
     if not ok and label=="copy Material":
         ok=ca_distinguish_g(frame,anchor,rect,value.upper(),actual.strip().upper())
     if not ok:
-        raise RuntimeError(f"CA01 {label}: expected {value!r}, read {actual!r}. No submission.")
+        raise FieldVerificationError(f"CA01 {label}: expected {value!r}, read {actual!r}. No submission.")
     logger.info("CA01 verified %s = %s",label,value)
 
 
 def ca_pair(sap,page,anchor,value):
     boxes=((240,184,409,25),(240,211,49,25)) if page=="initial" else ((225,43,409,25),(225,70,49,25))
-    reference_stamp=None
     for rect,target,label in zip(boxes,(value,SETTINGS.plant),("Material","Plant")):
         ca_guard(sap,page)
         if ca_anchor(screenshot(),sap,page)!=anchor:
-            raise RuntimeError(f"CA01 {page} moved before {label}.")
-        click_rect(cs01_rect(anchor,rect),x_offset=15)
-        ca_guard(sap,page)
-        verify_copy = page=="copy" and label=="Material"
-        copied=paste_sap_value(target,"CA01 "+page+" "+label,readback=verify_copy)
-        if verify_copy and copied:
-            if copied.upper()!=target.upper():
-                raise RuntimeError(f"CA01 reference mismatch: SAP returned {copied!r}.")
-            reference_stamp=field_signature(screenshot(),cs01_rect(anchor,rect))
-            if reference_stamp.sum()<4:
-                raise RuntimeError("CA01 copy material is blank after Tab.")
-            logger.info("CA01 reference verified by SAP clipboard: %s",copied)
-        elif verify_copy:
-            logger.info("No SAP clipboard readback. Checking reference from the field image.")
+            raise FieldVerificationError(f"CA01 {page} moved before {label}.")
+        paste_sap_value(target,"CA01 "+page+" "+label,rect=cs01_rect(anchor,rect))
     frame=screenshot()
     if ca_anchor(frame,sap,page)!=anchor:
-        raise RuntimeError("CA01 fields changed unexpectedly.")
-    if reference_stamp is None or not np.array_equal(
-            reference_stamp,field_signature(frame,cs01_rect(anchor,boxes[0]))):
-        ca_read(frame,anchor,boxes[0],value,page+" Material")
-    ca_read(frame,anchor,boxes[1],SETTINGS.plant,page+" Plant")
+        raise FieldVerificationError("CA01 fields changed unexpectedly.")
     ca_guard(sap,page)
     if page=="initial":
         return ca_material_sample(frame,anchor,boxes[0],value)
@@ -2732,7 +4613,7 @@ def ca_check_material(frame,anchor,material,page,sample):
             logger.info("CA01 verified %s Material %s against initial field",page,material)
             return
         if min(scores)<.85:
-            raise RuntimeError(f"CA01 {page} Material: character {int(np.argmin(scores))+1} differs from initial {material}. No submission.")
+            raise FieldVerificationError(f"CA01 {page} Material: character {int(np.argmin(scores))+1} differs from initial {material}. No submission.")
     ca_read(frame,anchor,rect,material,page+" Material")
 
 
@@ -2788,7 +4669,7 @@ def ca_verified_form(sap,page,material,sample=None):
         return fresh,anchor,stamp
     if last_error:
         raise last_error
-    raise TimeoutError(f"CA01 {page} fields did not settle. No submission.")
+    raise SapScreenTimeout(f"CA01 {page} fields did not settle. No submission.")
 
 
 def ca_recheck_form(sap,page,anchor,stamp):
@@ -2797,6 +4678,89 @@ def ca_recheck_form(sap,page,anchor,stamp):
     if ca_anchor(frame,sap,page)!=anchor or ca_body_stamp(frame,anchor,page)!=stamp:
         raise RuntimeError(f"CA01 {page} changed after verification. No submission.")
     return frame
+
+
+def _save_wording(code,text):
+    """Extract only transaction-specific wording, never an OCR identifier."""
+    if re.search(r"\b(?:not|no|never|cannot|failed|failure|errors?|already|unable|cancelled|canceled|rejected|unsuccessful|unsuccessfully|partially|invalid|incomplete|warnings?|will|could|must|would|should|can|to be|without)\b",text,re.I):
+        return ""
+    for line in text.lower().splitlines():
+        line=" ".join(line.split()).strip(" .!")
+        if code=="CA01" and re.fullmatch(
+                r"(?:routing|task list) (?:(?:was|has been) )?(?:successfully )?(saved|created)(?: successfully)?(?: with group\b.*| (?:and |for )?material\b.*)?",line):
+            return "Routing saved" if "saved" in line else "Routing created"
+        if code=="MMSC":
+            if re.search(r"\bfunction (?:(?:was|has been|successfully) )?carried out\b",line):
+                return "Function carried out"
+            if re.search(r"\b(?:storage locations?|data|material|changes)\b.{0,90}\b(?:saved|updated|maintained|changed|created)\b",line) and not re.search(r"\b(?:bom|routing|version)\b",line):
+                return "Storage locations saved"
+        if code=="CS01":
+            if re.fullmatch(r"creating bom for material\b.*",line):
+                return "Creating BOM for material"
+            if re.search(r"\b(?:bom|bill of materials?)\b.{0,100}\b(?:saved|created)\b",line):
+                return "BOM saved"
+        if code=="MM02" and re.fullmatch(r"material\b.{0,90} (?:changed|saved)(?: successfully)?",line):
+            return "Material changed" if "changed" in line else "Material saved"
+    return ""
+
+
+def _retry_save_read(code,sap,material,first,frame):
+    """One read-only retry of a live save. Never use this for historical CSV recovery."""
+    message=_save_wording(code,first)
+    if not message:
+        return None
+    def valid_screen(image):
+        hwnd,title=foreground_title()
+        if hwnd!=sap._hWnd:
+            raise FieldVerificationError(f"{code}: SAP focus changed during save check.")
+        patch=_status_patch(image,sap)
+        if patch and patch[0] in ("red","yellow"):
+            raise SaveUnconfirmed(f"{code} warning or error after Save. Verify SAP.")
+        if code=="CS01" and not (cs01_anchor(image,sap,"initial") or CS01_INITIAL_TITLE in normalize(title)):
+            return False
+        if code=="MMSC" and not mmsc_screen_kind([],title):
+            return False
+        return bool((patch and patch[0] in ("green","blue")) or sap_green_status(image,sap))
+    if not valid_screen(frame):
+        return None
+    narrow=getattr(ACTIVE_STATUS,"text","")
+    issue=_material_issue(code,material,first)
+    if issue:
+        _flag(code,issue)
+    if code=="CA01":
+        group_issue=_group_issue(first,narrow)
+        if group_issue:
+            _flag(code,group_issue)
+    logger.info("%s: rereading SAP status once for CSV material %s. No repeat Save.",code,material)
+    time.sleep(.35)
+    CONTROL.checkpoint()
+    new=screenshot()
+    if not valid_screen(new):
+        raise SaveUnconfirmed(f"{code} status disappeared on retry. Verify SAP.")
+    second=cs01_read_bar(new,sap)
+    if foreground_title()[0]!=sap._hWnd:
+        raise FieldVerificationError(f"{code} lost focus during status retry.")
+    if _save_wording(code,second)!=message:
+        raise SaveUnconfirmed(f"{code} save message not confirmed on retry. Verify SAP.")
+    retry_issue=_material_issue(code,material,second)
+    if retry_issue:
+        patch=_status_patch(new,sap)
+        if patch and _reread_status_id(patch[1],code,material,message):
+            logger.info("%s material %s verified on isolated status line",code,material)
+            if not issue:
+                _flag(code,"Retry "+retry_issue+" (matched on reread)")
+            retry_issue=""
+    if retry_issue and retry_issue!=issue:
+        _flag(code,"Retry "+retry_issue)
+    if code=="CA01":
+        group_retry=_group_issue(first,narrow,second)
+        if group_retry and group_retry!=group_issue:
+            _flag(code,group_retry)
+    if not getattr(ACTIVE_STATUS,"notes",None) and not re.search(r"\bmaterial\s+\S+",first,re.I):
+        _flag(code,f"OCR retry for CSV material {material}: {first.splitlines()[0][:120]}")
+    _confirmed_message(message)
+    logger.info("%s: save confirmed by repeated wording. Continuing %s.",code,material)
+    return "ok"
 
 
 def process_ca01(sap,row):
@@ -2833,7 +4797,7 @@ def process_ca01(sap,row):
             time.sleep(.2)
             frame=screenshot()
         if ca_anchor(frame,sap,"select")!=dialog or not ca_radio_selected(frame,dialog):
-            raise RuntimeError("CA01: Routing radio button not verified.")
+            raise FieldVerificationError("CA01: Routing radio button not verified.")
         ca_guard(sap,"select")
         press("enter")
         _,dialog=ca_wait(sap,"copy")
@@ -2844,19 +4808,12 @@ def process_ca01(sap,row):
     status=(240,535,39,25)
     ca_guard(sap,"header")
     step(f"CA01: setting Overall Status to {SETTINGS.ca01_status}")
-    click_rect(cs01_rect(anchor,status))
-    ca_guard(sap,"header")
-    paste_sap_value(SETTINGS.ca01_status,"CA01 Overall Status")
-    time.sleep(.2)
-    frame=screenshot()
-    if ca_anchor(frame,sap,"header")!=anchor:
-        raise RuntimeError("CA01 header changed before status verification.")
-    ca_check_status(frame,anchor,status)
+    paste_sap_value(SETTINGS.ca01_status,"CA01 Overall Status",rect=cs01_rect(anchor,status))
     ca_recheck_form(sap,"header",anchor,stamp)
     press("enter")
     frame,anchor,stamp=ca_verified_form(sap,"operations",material,sample)
     old=cs01_read_bar(frame,sap)
-    if ca_saved(old,material):
+    if ca_saved(old,material) or _save_wording("CA01",old):
         raise RuntimeError("CA01: prior routing confirmation visible before Save.")
     fresh=ca_recheck_form(sap,"operations",anchor,stamp)
     point=cs01_save_button(fresh,anchor)
@@ -2873,9 +4830,18 @@ def process_ca01(sap,row):
         logger.info("CA01 SAP status: %r",bar[:220])
         if re.search(r"\b(?:not saved|cannot|already exists|not created|error|failed)\b",bar,re.I):
             raise RuntimeError("CA01 rejected: "+bar[:180])
-        if ca_saved(bar,material):
+        if (_save_wording("CA01",bar) and _group_issue(bar,getattr(ACTIVE_STATUS,"text",""))):
+            recovered=_retry_save_read("CA01",sap,material,bar,frame)
+            if recovered:
+                return recovered
+        if ca_saved(bar,material) and (not re.search(r"\bmaterial\b",bar,re.I) or
+                re.search(r"\bmaterial\s+0*"+re.escape(material)+r"(?=[.!]?(?:\s|$))",bar,re.I)):
+            _confirmed_message(bar)
             return "ok"
-    raise TimeoutError("CA01 Save clicked once. Verify routing in SAP before retrying.")
+        recovered=_retry_save_read("CA01",sap,material,bar,frame)
+        if recovered:
+            return recovered
+    raise SaveUnconfirmed("CA01 Save clicked once. Verify routing in SAP before retrying.")
 
 
 # MM02 production version creation.
@@ -2922,20 +4888,121 @@ def mm02_guard(sap,key):
             raise RuntimeError("MM02 unexpected window "+title)
 
 
-def mm02_wait(sap,key):
+def _mm02_weight_ready(sap,data,original,material,frame,patch):
+    """Act only on the same verified Basic Data screen and unchanged SAP warning."""
+    mm02_guard(sap,"data")
+    handle,title=foreground_title()
+    if handle!=sap._hWnd or not re.search(r"\bchange\s+material\s+0*"+re.escape(material)+r"(?=\s*\(|$)",title,re.I):
+        raise FieldVerificationError("MM02 weight warning belongs to an unverified material.")
+    fresh=screenshot()
+    if mm02_find(fresh,sap,"mrp4"):
+        return False
+    current=_status_patch(fresh,sap)
+    if patch is None:
+        # First acknowledgement can clear the status while Basic Data still has focus.
+        left=max(0,sap.left)
+        bottom=min(fresh.height,sap.top+sap.height)
+        for im in (frame,fresh):
+            strip=im.crop((left+18,bottom-37,left+560,bottom-13)).convert("L")
+            if np.any(np.asarray(strip)<145):
+                return False
+        if current:
+            return False
+    elif (not current or current[0]!=patch[0] or current[1].size!=patch[1].size
+            or current[1].tobytes()!=patch[1].tobytes()):
+        return False
+    if mm02_find(fresh,sap,"data")!=data:
+        raise FieldVerificationError("MM02 data window moved before weight confirmation.")
+    rect=cs01_rect(data,(140,238,409,25))
+    if not np.array_equal(field_signature(original,rect),field_signature(fresh,rect)):
+        raise FieldVerificationError("MM02 material changed before weight confirmation.")
+    # The tab strip scrolls when MRP 4 is selected. Compare the fixed weight labels instead.
+    labels=(38,642,125,54)
+    def ink(im):
+        return np.asarray(pv_crop(im,data,labels).convert("L"))<140
+    base=ink(original)
+    def same_labels(im):
+        observed=ink(im)
+        return (base & observed).sum()>=.80*(base | observed).sum()
+    if base.sum()<60 or not same_labels(fresh) or not same_labels(frame):
+        raise FieldVerificationError("MM02 Basic Data weight labels changed. No Enter sent.")
+    return foreground_title()==(handle,title)
+
+
+def _mm02_report_warning(sap,frame):
+    """Read a foreground Warning or Error from this SAP session after Check."""
+    handle,title=foreground_title()
+    key=session_key(sap.title)
+    if not key or handle==sap._hWnd or normalize(title) not in (normalize(key+" Warning"),normalize(key+" Error")):
+        return
+    window=gw.getActiveWindow()
+    if not window or window._hWnd!=handle:
+        return
+    x,y,w,h=window.left,window.top,window.width,window.height
+    if w<250 or h<95 or min(x,y)<0 or x+w>frame.width or y+h>frame.height:
+        return
+    # Exclude the title, icon, and action buttons, including New entry.
+    area=(x+round(w*.086),y+round(h*.20),x+round(w*.96),y+round(h*.70))
+    part=frame.crop(area).convert("L")
+    try:
+        raw=pytesseract.image_to_string(part.resize((part.width*2,part.height*2)),
+                                         lang="eng",config="--psm 6",timeout=3)
+    except RuntimeError:
+        raw=""
+    if foreground_title()!=(handle,title):
+        return
+    text=" ".join(raw.split())
+    if normalize(text) in ("no bill of material exists","no bill of materials exists"):
+        raise MaterialPopup(f"No bill of material exists for plant {SETTINGS.plant}, alternative 1, usage Z. "
+                            "Check CS01 before retrying MM02. E001 was not saved.")
+    kind="error" if normalize(title).endswith("error") else "warning"
+    if not text:
+        text="SAP dialog text unreadable. See the error screenshot"
+    raise MaterialPopup(f"MM02 BOM check {kind}: {text[:220]}. E001 was not saved.")
+
+
+def mm02_wait(sap,key,*,transition=None):
     end=CONTROL.now()+SETTINGS.screen_timeout
     previous=None
+    presses=0
+    max_enters=4
+    retry_at=0
     while CONTROL.now()<end:
         CONTROL.checkpoint()
         time.sleep(.2)
         frame=screenshot()
+        if key=="report":
+            _mm02_report_warning(sap,frame)
         anchor=mm02_find(frame,sap,key)
+        if transition and not anchor and CONTROL.now()>=retry_at:
+            data,original,material=transition
+            patch=_status_patch(frame,sap)
+            if patch and patch[0]=="red":
+                raise RuntimeError("MM02 SAP error switching to MRP 4. No Enter sent.")
+            if (patch and patch[0] in ("yellow","blue")) or (presses==1 and patch is None):
+                if patch and not _weight_warning(frame,sap,switching=True):
+                    raise RuntimeError("MM02 unexpected warning switching to MRP 4. No Enter sent.")
+                if presses>=max_enters:
+                    raise RuntimeError(f"MM02 weight warning persisted after {presses} Enter presses. Check C and D. No Save sent.")
+                if CONTROL.now()>=end:
+                    break
+                if _mm02_weight_ready(sap,data,original,material,frame,patch):
+                    if CONTROL.now()>=end:
+                        break
+                    presses+=1
+                    logger.info("MM02 Basic Data verified, status=%s",patch[0] if patch else "cleared")
+                    _flag("MM02","Net weight exceeds gross weight during MRP 4 selection. Weights unchanged.")
+                    step(f"MM02 · Weight warning before MRP 4 · Enter {presses}/{max_enters}")
+                    press("enter")
+                    retry_at=CONTROL.now()+1.4
+                    previous=None
+                    continue
         if anchor and anchor==previous:
             mm02_guard(sap,key)
             logger.info("MM02 detected %s at %s",key,anchor)
             return frame,anchor
         previous=anchor
-    raise TimeoutError("MM02 could not confirm "+key+". Check SAP messages.")
+    raise SapScreenTimeout("MM02 could not confirm "+key+". Check SAP messages.")
 
 
 def mm02_recheck(sap,key,anchor):
@@ -2949,19 +5016,8 @@ def mm02_recheck(sap,key,anchor):
 def mm02_value(sap,key,anchor,rect,value,name):
     box=cs01_rect(anchor,rect)
     mm02_recheck(sap,key,anchor)
-    click_rect(box,x_offset=15)
     mm02_guard(sap,key)
-    copied=paste_sap_value(value,"MM02 "+name,readback=True)
-    time.sleep(.2)
-    frame=mm02_recheck(sap,key,anchor)
-    if copied and copied.strip().upper()!=value.upper():
-        raise RuntimeError("MM02 "+name+" clipboard mismatch.")
-    if not copied and not exact_field(frame,box,value)[0]:
-        raise RuntimeError("MM02 "+name+" could not be verified.")
-    stamp=field_signature(frame,box)
-    if stamp.sum()<4:
-        raise RuntimeError("MM02 empty "+name)
-    return frame,stamp
+    paste_sap_value(value,"MM02 "+name,rect=box)
 
 
 def mm02_menu_point(before,after,sap,button):
@@ -3013,7 +5069,7 @@ def mm02_menu_point(before,after,sap,button):
     return None
 
 
-def process_mm02(sap,row):
+def process_mm02(sap,row,*,setup=None):
     material=cell(row,MATERIAL_COLUMN)
     step(f"{material}: opening MM02 for MRP 4")
     ensure_sap_active(sap)
@@ -3029,36 +5085,24 @@ def process_mm02(sap,row):
     paste_sap_value("/nMM02","transaction",command=True)
     _,base=mm02_wait(sap,"initial")
     rect=(190,211,409,25)
-    frame,stamp=mm02_value(sap,"initial",base,rect,material,"Material")
+    mm02_value(sap,"initial",base,rect,material,"Material")
+    frame=mm02_recheck(sap,"initial",base)
     sample=ca_material_sample(frame,base,rect,material)
-    fresh=mm02_recheck(sap,"initial",base)
-    if not np.array_equal(stamp,field_signature(fresh,cs01_rect(base,rect))):
-        raise RuntimeError("MM02 Material changed before Enter.")
     press("enter")
-    _,views=mm02_wait(sap,"views")
-    mm02_recheck(sap,"views",views)
-    press("enter")
-    frame,org=mm02_wait(sap,"org")
-    rect=(225,70,49,25)
-    box=cs01_rect(org,rect)
-    if exact_field(frame,box,SETTINGS.plant)[0]:
-        step(f"MM02 Plant already {SETTINGS.plant}")
-        stamp=field_signature(frame,box)
-    else:
-        frame,stamp=mm02_value(sap,"org",org,rect,SETTINGS.plant,"Plant")
-    if not np.array_equal(stamp,field_signature(mm02_recheck(sap,"org",org),box)):
-        raise RuntimeError("MM02 Plant changed before Enter.")
-    press("enter")
+    if not setup:
+        _,views=mm02_wait(sap,"views")
+        mm02_recheck(sap,"views",views)
+    continue_org(sap,"MM02",setup)
     frame,data=mm02_wait(sap,"data")
     box=cs01_rect(data,(140,238,409,25))
     current=ca_material_sample(frame,data,(140,238,409,25),material)
     if sample is None or current is None or not all(
             cv2.matchTemplate(a,b,cv2.TM_CCOEFF_NORMED)[0,0]>=.97 for a,b in zip(sample,current)):
         if not exact_field(frame,box,material)[0]:
-            raise RuntimeError("MM02 data screen material mismatch.")
+            raise FieldVerificationError("MM02 data screen material mismatch.")
     before,button=mm02_wait(sap,"tabs")
     if mm02_find(before,sap,"data")!=data or not np.array_equal(field_signature(frame,box),field_signature(before,box)):
-        raise RuntimeError("MM02 material screen changed.")
+        raise FieldVerificationError("MM02 material screen changed.")
     step("MM02 opening the tab list")
     click(*button[:2])
     time.sleep(.45)
@@ -3101,7 +5145,7 @@ def pv_match(frame,anchor,key,limit=.88,offset=(0,0)):
 def pv_require(frame,anchor,*keys):
     for key in keys:
         if not pv_match(frame,anchor,key):
-            raise RuntimeError(f"MM02 cannot verify {key}. No save.")
+            raise FieldVerificationError(f"MM02 cannot verify {key}. No save.")
 
 
 def pv_green(frame,anchor):
@@ -3138,18 +5182,18 @@ def pv_click(sap,key,anchor,x,y):
     click(*cs01_rect(anchor,(x,y,1,1))[:2])
 
 
-def pv_mrp(sap,data,original,material):
-    image,anchor=mm02_wait(sap,"mrp4")
+def pv_mrp(sap,data,original,material,*,switching=False):
+    image,anchor=mm02_wait(sap,"mrp4",transition=(data,original,material) if switching else None)
     if anchor!=data or mm02_find(image,sap,"data")!=data:
         raise RuntimeError("MM02 MRP 4 window changed.")
     if SETTINGS.plant==PLANT:
         pv_require(image,data,"plant")
     elif not exact_field(image,cs01_rect(data,(140,292,49,25)),SETTINGS.plant)[0]:
-        raise RuntimeError(f"MM02 MRP 4 Plant {SETTINGS.plant} not verified. No save.")
+        raise FieldVerificationError(f"MM02 MRP 4 Plant {SETTINGS.plant} not verified. No save.")
     field=cs01_rect(data,(140,238,409,25))
     if not np.array_equal(field_signature(original,field),field_signature(image,field)):
         if not exact_field(image,field,material)[0]:
-            raise RuntimeError("MM02 MRP 4 material mismatch.")
+            raise FieldVerificationError("MM02 MRP 4 material mismatch.")
     return image
 
 
@@ -3295,13 +5339,14 @@ def pv_wait_for_entry(sap,prior_count,today,reopened=False):
             step("MM02 overview still open. Clicking Continue once")
             pv_click(sap,"overview",overview,326,534)
             clicked=True
-    raise TimeoutError("MM02 overview still open. No save.")
+    raise FieldVerificationError("MM02 overview still open. No save.")
 
 
 def pv_create(sap,material,data,original):
     today=datetime.now().strftime("%d.%m.%Y")
-    step(f"MM02 {material}: MRP 4, Production Versions, plant {SETTINGS.plant}")
-    pv_mrp(sap,data,original,material)
+    step(f"MM02 {material}: waiting for MRP 4, plant {SETTINGS.plant}")
+    pv_mrp(sap,data,original,material,switching=True)
+    step("MM02 MRP 4 verified. Opening Production Versions")
     pv_click(sap,"mrp4",data,157,439)
     image,overview=mm02_wait(sap,"overview")
     pv_require(image,overview,"new")
@@ -3324,17 +5369,18 @@ def pv_create(sap,material,data,original):
     pv_require(image,details,"check")
     if pv_green(image,details):
         raise RuntimeError("MM02 unexpected check result on new details.")
-    fields=[(234,55,"E001","Production Version"),(300,55,"Lackieren LB","Description"),
-            (240,190,today,"Valid From"),(650,190,"31.12.9999","Valid To"),
-            (235,379,"1","Alternative BOM"),(554,379,"Z","BOM Usage")]
-    for x,y,value,label in fields:
+    fields=[((225,43,49,25),"E001","Production Version"),
+            ((285,43,409,25),"Lackieren LB","Description"),
+            ((225,178,109,25),today,"Valid From"),
+            ((635,178,109,25),"31.12.9999","Valid To"),
+            ((225,367,29,25),"1","Alternative BOM"),
+            ((545,367,19,25),"Z","BOM Usage")]
+    for rect,value,label in fields:
         image=mm02_recheck(sap,"details",details)
         pv_require(image,details,"check")
-        pv_click(sap,"details",details,x,y)
         mm02_guard(sap,"details")
-        paste_sap_value(value,"MM02 "+label)
-    image=mm02_recheck(sap,"details",details)
-    pv_verify(image,details,today)
+        paste_sap_value(value,"MM02 "+label,rect=cs01_rect(details,rect))
+    mm02_recheck(sap,"details",details)
     return pv_check_and_save(sap,material,data,original,details,today,prior_count)
 
 
@@ -3344,13 +5390,13 @@ def pv_compare_report(original,data,material,target):
             cv2.matchTemplate(a,b,cv2.TM_CCOEFF_NORMED)[0,0]<.93
             for a,b in zip(np.array_split(source,len(material),axis=1),
                            np.array_split(target,len(material),axis=1))):
-        raise RuntimeError("MM02 BOM report material differs from MRP 4.")
+        raise FieldVerificationError("MM02 BOM report material differs from MRP 4.")
 
 
 def pv_resume_pending(sap,material,active):
     data=mm02_find(active,sap,"data")
     if not data:
-        raise RuntimeError("MM02 resume could not identify material screen.")
+        raise FieldVerificationError("MM02 resume could not identify material screen.")
     title=pv_crop(active,data,(96,95,940,37)).convert("L")
     for scale in (1,2,3):
         line=pytesseract.image_to_string(title.resize((940*scale,37*scale)),lang="eng",config="--psm 7")
@@ -3358,7 +5404,7 @@ def pv_resume_pending(sap,material,active):
         if match and match.group(1).upper()==material.upper():
             break
     else:
-        raise RuntimeError("MM02 resume cannot verify the material in the SAP title.")
+        raise FieldVerificationError("MM02 resume cannot verify the material in the SAP title.")
     image,overview=mm02_wait(sap,"overview")
     cells=pv_table_cells(image,overview)
     if len(cells)!=1:
@@ -3379,14 +5425,14 @@ def pv_resume_pending(sap,material,active):
 
 
 def pv_check_and_save(sap,material,data,original,details,today,prior_count):
-    step("MM02 E001 details verified. Checking BOM.")
+    step("MM02 E001 details entered. Checking BOM.")
     pv_click(sap,"details",details,759,55)
     report,anchor=mm02_wait(sap,"report")
     pv_require(report,anchor,"report_version","report_bom","bom","close")
     if SETTINGS.plant==PLANT:
         pv_require(report,anchor,"report_plant")
     elif not exact_field(report,cs01_rect(anchor,(593,78,49,24)),SETTINGS.plant)[0]:
-        raise RuntimeError(f"MM02 BOM report Plant {SETTINGS.plant} not verified. No save.")
+        raise FieldVerificationError(f"MM02 BOM report Plant {SETTINGS.plant} not verified. No save.")
     # Confirm each report character from the already verified MRP 4 material.
     width=10*len(material)
 
@@ -3394,7 +5440,7 @@ def pv_check_and_save(sap,material,data,original,details,today,prior_count):
     if original is not None:
         pv_compare_report(original,data,material,target)
     if (np.asarray(pv_crop(report,anchor,(106+width,82,10,16)).convert("L"))<135).sum()>4:
-        raise RuntimeError("MM02 unexpected material suffix on BOM report.")
+        raise FieldVerificationError("MM02 unexpected material suffix on BOM report.")
     # The result must contain only the positive message on the expected line.
     for area in [(428,323,45,24),(584,323,211,24)]:
         if (np.asarray(pv_crop(report,anchor,area).convert("L"))<110).sum()>5:
@@ -3406,7 +5452,6 @@ def pv_check_and_save(sap,material,data,original,details,today,prior_count):
     image,details=mm02_wait(sap,"details")
     if not pv_green(image,details):
         raise RuntimeError("MM02 BOM check status is not green. No save.")
-    pv_verify(image,details,today)
     image=mm02_recheck(sap,"details",details)
     if not pv_green(image,details):
         raise RuntimeError("MM02 green check changed.")
@@ -3419,7 +5464,7 @@ def pv_check_and_save(sap,material,data,original,details,today,prior_count):
         pv_compare_report(original,data,material,target)
     image=pv_mrp(sap,data,original,material)
     old=cs01_read_bar(image,sap)
-    if pv_confirmed(old,material):
+    if pv_confirmed(old,material) or _save_wording("MM02",old):
         raise RuntimeError("MM02 prior save confirmation still visible.")
     image=mm02_recheck(sap,"mrp4",data)
     if mm02_find(image,sap,"overview") or mm02_find(image,sap,"details"):
@@ -3444,8 +5489,38 @@ def pv_check_and_save(sap,material,data,original,details,today,prior_count):
         if re.search(r"\b(?:not saved|not changed|error|failed|cannot|no changes)\b",bar,re.I):
             raise RuntimeError("MM02 save rejected: "+bar[:180])
         if sap_green_status(image,sap) and pv_confirmed(bar,material):
+            _confirmed_message(bar)
             return "ok"
-    raise TimeoutError("MM02 save unconfirmed. Verify E001 in SAP before retrying.")
+        if sap_green_status(image,sap):
+            recovered=_retry_save_read("MM02",sap,material,bar,image)
+            if recovered:
+                return recovered
+    raise SaveUnconfirmed("MM02 save unconfirmed. Verify E001 in SAP before retrying.")
+
+
+def setup_candidate(rows,settings):
+    """Choose a setup row independently of the normal T-code switches."""
+    start=max(FIRST_DATA_ROW,settings.first_row)
+    end=settings.last_row
+    if end and end<start:
+        raise ValueError("End row must be at least the start row.")
+    for number,row in enumerate(rows,1):
+        if end and number>end:
+            break
+        if number<start or not cell(row,0) or material_completed(row) or cell(row,11).startswith("Material already maintained for this"):
+            continue
+        if settings.skip_done and cell(row,STATUS_COLUMN):
+            continue
+        if all(completed_flags(row)):
+            continue
+        if any(c in raw for raw in (row[0],row[7] if len(row)>7 else "") for c in "\r\n\t"):
+            raise ValueError(f"Row {number} · Remove tabs or line breaks from A and H.")
+        if not cell(row,REFERENCE_COLUMN):
+            raise ValueError(f"Row {number} · {cell(row,0)} needs a Copy From material in column H.")
+        if not completed_flags(row)[0]:
+            validate_row_weights(number,row)
+        return number,row
+    raise ValueError("No unfinished material available for SAP setup in the selected rows. Check the row range and Skip rows with a comment in L.")
 
 
 def _batch_plan(rows, settings):
@@ -3457,8 +5532,10 @@ def _batch_plan(rows, settings):
         raise ValueError("End row must be at least the start row.")
     plan=[]
     for number in range(first,last+1):
+        if settings.selected_rows is not None and number not in settings.selected_rows:
+            continue
         row=rows[number-1]
-        if not cell(row,0) or (settings.skip_done and cell(row,11)):
+        if not cell(row,0) or material_completed(row) or (settings.skip_done and cell(row,11)):
             continue
         try:
             if not pending_materials(rows,replace(settings,first_row=number,last_row=number)):
@@ -3472,7 +5549,7 @@ def _batch_plan(rows, settings):
     return plan
 
 
-def _row_error(rows,bom,number,name,reason,stopped=False):
+def _row_error(rows,bom,number,name,reason,stopped=False,*,elapsed=None):
     """Never infer completion or destroy an unresolved save marker on failure."""
     row=rows[number-1]
     previous=cell(row,11)
@@ -3493,18 +5570,43 @@ def _row_error(rows,bom,number,name,reason,stopped=False):
     updated=row.copy()
     updated.extend([""]*max(0,12-len(updated)))
     updated[11]=" | ".join(dict.fromkeys([message]+parts))
+    if name in STEP_NAMES and not stopped:
+        i=STEP_NAMES.index(name)
+        flags=completed_flags(row)
+        # Preserve inferred legacy completions before replacing the old L comment.
+        updated.extend([""]*max(0,17-len(updated)))
+        for k,done in enumerate(flags):
+            if done and not cell(row,12+k):
+                updated[12+k]="Done"
+        sap_text=ACTIVE_STATUS.text if ACTIVE_STATUS and ACTIVE_STATUS.kind in ("red","yellow") else ""
+        if not flags[i] and (not cell(row,12+i) or cell(row,12+i).startswith(name+" ")):
+            detail=sap_text or text
+            updated[12+i]=detail if detail.startswith(name+" ") else name+" "+detail
+        if sap_text and not message.startswith("Stopped MM02 - MM02 "):
+            outstanding=[x for x in [message]+parts if x.startswith("Review save ") or waiting_for_yes(x)]
+            updated[11]=" | ".join(dict.fromkeys([sap_text]+outstanding))
+    if name=="MM01" and text==MAINTAINED_STATUS and not parts:
+        updated[STATUS_COLUMN]=MAINTAINED_STATUS
+        updated[12]="MM01 "+MAINTAINED_STATUS
+    elif material_completed(updated):
+        updated[STATUS_COLUMN]="Error "+name+" - "+text
+    _apply_condition(row,updated,extra=_audit_note(name,text))
+    _set_duration(updated,elapsed)
     pending_rows=rows.copy()
     pending_rows[number-1]=updated
     save_csv_rows(pending_rows,bom)
     row[:]=updated
-    EVENTS.emit("row",row=number,status=row[11],marks=[cell(row,n) for n in range(12,17)])
+    EVENTS.emit("row",row=number,status=row[11],condition=cell(row,17),duration=cell(row,TIME_COLUMN),marks=[cell(row,n) for n in range(12,17)])
     logger.error("CSV row %d: %s",number,row[11])
 
 
 def _next_material_ready(sap,failed_step):
     """Dismiss only a recognized, non-saving dialog belonging to this session."""
     step("Checking SAP before the next material")
-    for attempt in range(6):
+    deadline=CONTROL.now()+SETTINGS.screen_timeout
+    seen=set()
+    title=""
+    while CONTROL.now()<deadline:
         CONTROL.checkpoint()
         if not sap_in_front(sap):
             raise RuntimeError("SAP focus lost. Batch stopped before the next material.")
@@ -3519,53 +5621,90 @@ def _next_material_ready(sap,failed_step):
         if not any(name.endswith(t) for t in (
             "select view(s", "select views", "organizational levels","select type",
             "production version details","production version overview",
-            "select object to be copied","/200 error","/200 information")):
+            "select object to be copied","/200 error","/200 information","/200 warning")):
             break
         if foreground_title()!=(handle,title):
             continue
-        logger.info("Leaving %s dialog after %s error",title,failed_step)
-        press("esc")
-        time.sleep(.45)
+        current=(handle,title)
+        if current not in seen:
+            seen.add(current)
+            logger.info("Leaving %s dialog after %s error",title,failed_step)
+            _cancel_setup_popup(sap,current)
+        time.sleep(.35)
     raise RuntimeError(f"Resolve SAP dialog '{title}' before continuing. No automatic confirmation sent.")
 
 
-def run(settings=None, *, prepared=False):
-    global SAP_WINDOW, SETTINGS, CSV_SIGNATURE, SAVE_CHECKPOINT
+def run(settings=None, *, prepared=False, setup=None, defaults=None):
+    global SAP_WINDOW, SETTINGS, CSV_SIGNATURE, SAVE_CHECKPOINT, ACTIVE_STATUS
     if settings is not None:
         SETTINGS=settings
     if not prepared:
         CONTROL.reset()
     SAP_WINDOW=None
+    successful_seconds = 0.0
     summary=dict(processed=0,failed=0,visited=0,total=0,error_200=0,mm01=0,mmsc=0,
                  cs01=0,ca01=0,mm02=0,stopped=False)
     EVENTS.emit("state",state="running")
+    logger.info("VW_FillFast · Material timing v48 · %s",Path(__file__).resolve())
     handlers=(process_material,process_storage_locations,process_cs01,process_ca01,process_mm02)
     try:
         CONTROL.checkpoint()
-        if not any(getattr(SETTINGS,"run_"+code.lower()) for code in STEP_NAMES):
+        if not setup and not any(getattr(SETTINGS,"run_"+code.lower()) for code in STEP_NAMES):
             raise RuntimeError("Select at least one transaction.")
         validate_sap_settings(SETTINGS)
         SETTINGS.plant=SETTINGS.plant.strip().upper()
         SETTINGS.ca01_status=SETTINGS.ca01_status.strip().upper()
-        CSV_SIGNATURE=csv_signature(Path(SETTINGS.csv_file))
-        rows,has_bom=load_csv_rows()
+        csv_path=Path(SETTINGS.csv_file)
+        CSV_SIGNATURE=_csv_retry(csv_path,"read file information",lambda:csv_signature(csv_path))
+        rows,has_bom=_csv_retry(csv_path,"read",load_csv_rows)
+        _csv_retry(csv_path,"check file",lambda:_csv_unchanged(csv_path))
+        if SETTINGS.selected_rows is not None:
+            for n,expected in SETTINGS.selected_rows.items():
+                if not FIRST_DATA_ROW<=n<=len(rows) or cell(rows[n-1],0)!=expected:
+                    raise ValueError(f"Material changed at row {n}. Reload Materials and select again.")
+        _condition_header(rows,has_bom)
+        summary["corrected"]=_repair_conditions(rows,has_bom)
+        normalize_csv_weights(rows,has_bom)
         items=_batch_plan(rows,SETTINGS)
+        if setup:
+            if not getattr(setup,"inline_org",False):
+                raise ValueError("Install the matching defult.py for command positioning v25.")
+            number,candidate=setup_candidate(rows,SETTINGS)
+            if number!=setup.number:
+                if 1<=setup.number<=len(rows) and material_completed(rows[setup.number-1]):
+                    setup.use_pending(number,candidate)
+                else:
+                    raise ValueError("The pending setup row changed. Reload the CSV.")
+            logger.info("SAP setup uses row %d, material %s. Normal step switches apply only to later rows.",
+                        number,cell(candidate,0))
+            first=setup.plan(rows,SETTINGS)
+            later=[item for item in items if item[0]>setup.number]
+            if any(cell(r,0).upper()==setup.inputs.create for _,r,_ in later):
+                raise ValueError("Duplicate setup material in the selected range. Remove the duplicate before starting.")
+            items=first+later
         summary["total"]=len(items)
         EVENTS.emit("progress",done=0,total=len(items),success=0,failed=0)
         if not items:
             step("No pending materials in this range")
             return summary
+        _csv_retry(csv_path,"check write access",lambda:_csv_probe(csv_path))
+        CONTROL.checkpoint()
+        logger.info("CSV ready: %s.",csv_path.name)
         configure_tesseract()
         sap=find_sap_window()
         SAP_WINDOW=sap
+        if sys.platform == "win32":
+            _worker.reminders = _ReminderGuard(sap)
         maximize_sap(sap)
         bring_to_front(sap)
         CONTROL.checkpoint()
-        save_csv_rows(rows,has_bom)
         need_reset=None
         uncertain=set()
+        setup_pending=bool(setup)
+        retry_setup=None
         for index,(number,row,invalid) in enumerate(items,1):
             CONTROL.checkpoint()
+            first_setup=setup if setup_pending and (index==1 or number==retry_setup) else None
             material=cell(row,0)
             if material.upper() in uncertain:
                 invalid="Earlier failure for the same material in this batch. Review before retrying."
@@ -3577,54 +5716,173 @@ def run(settings=None, *, prepared=False):
             writing=False
             failed=False
             complete=False
+            started = CONTROL.now()
+            elapsed = 0.0
+            _worker.ocr_cache = None
             try:
                 EVENTS.emit("current",row=number,material=material,transaction=name,index=index,total=len(items))
                 if invalid:
                     raise RuntimeError(invalid)
-                for i,enabled in enumerate(planned_steps(row)):
+                if first_setup and number==retry_setup:
+                    retry_setup=None
+                elif setup_pending and index>1:
+                    if all(getattr(SETTINGS,"run_"+c.lower()) for c in STEP_NAMES):
+                        setup.use_pending(number,row)
+                        from dataclasses import replace
+                        setup.plan(rows,replace(SETTINGS,first_row=number))
+                        first_setup=setup
+                    elif setup and not {"MM01","MM02"}.issubset(setup.verified):
+                        raise FieldVerificationError("Setup incomplete. Select all five T-codes to retry setup on a later row.")
+                if first_setup:
+                    plan=tuple(not flag for flag in completed_flags(row))
+                    logger.info("First material %s · MM01 → MMSC → CS01 → CA01 → MM02",material)
+                else:
+                    plan=planned_steps(row)
+                    logger.info("Row %d · %s · pending sequence %s · on error %s",number,material,
+                                " -> ".join(code for code,on in zip(STEP_NAMES,plan) if on),
+                                "continue after material errors, stop on uncertain field input" if SETTINGS.continue_on_error else "stop")
+                result=None
+                bom_review=False
+                for i,enabled in enumerate(plan):
                     if not enabled:
                         continue
                     name=STEP_NAMES[i]
+                    _worker.ocr_cache = None
+                    _worker.field_read = None
                     EVENTS.emit("current",row=number,material=material,transaction=name,index=index,total=len(items))
                     EVENTS.emit("row",row=number,status="Running "+name)
                     step(f"{name} · {material}")
+                    def status_update(text):
+                        nonlocal writing
+                        repaint=(name=="CS01" and ACTIVE_STATUS.kind=="yellow"
+                                 and "Review save CS01 - awaiting SAP confirmation" in cell(row,11)
+                                 and re.fullmatch(r"(?:Creati)?ng BOM for material .+",text,re.I))
+                        if ACTIVE_STATUS.kind in ("yellow","red") and not repaint:
+                            _flag(name,ACTIVE_STATUS.kind+" SAP message: "+text)
+                        writing=True
+                        write_progress(rows,has_bom,number,text)
+                        writing=False
+                    ACTIVE_STATUS=TransactionStatus(sap,status_update)
                     def checkpoint():
                         nonlocal writing
                         CONTROL.checkpoint()
+                        ACTIVE_STATUS.text=ACTIVE_STATUS.kind=""
                         writing=True
                         write_progress(rows,has_bom,number,"Review save "+name+" - awaiting SAP confirmation")
                         writing=False
                     SAVE_CHECKPOINT=checkpoint
                     CONTROL.checkpoint()
-                    if csv_signature(Path(SETTINGS.csv_file))!=CSV_SIGNATURE:
-                        raise OSError("CSV changed outside this batch.")
+                    _csv_retry(csv_path,"check file",lambda:_csv_unchanged(csv_path))
                     if i!=0 and "last data screen reached" in normalize(foreground_title()[1]):
                         raise RuntimeError("MM01 save dialog is still open. Resolve it in SAP before continuing.")
-                    if i==1 and mmsc_timed_out(review_notes(cell(row,11)).get("MMSC")):
+                    if i==3 and review_notes(cell(row,11)).get("CA01")==CA01_PENDING:
+                        result=_recover_prior_routing(number,row)
+                    elif i==2 and review_notes(cell(row,11)).get("CS01")==CS_WARNING:
+                        result=_review_cs_warning(sap,number,row)
+                    elif i==2 and review_notes(cell(row,11)).get("CS01")==CS_TIMEOUT:
+                        result=recover_cs01(sap,number,material)
+                    elif i==1 and mmsc_timed_out(review_notes(cell(row,11)).get("MMSC")):
                         result=recover_mmsc(number,row)
                     elif i==0 and waiting_for_yes(review_notes(cell(row,11)).get("MM01")):
                         result=resume_mm01_save(cell(row,0))
+                    elif defaults is not None and i in (0,4) and name not in defaults.verified:
+                        result=handlers[i](sap,row,setup=defaults)
+                    elif first_setup and i in (0,4):
+                        result=handlers[i](sap,row,setup=first_setup)
                     else:
                         result=handlers[i](sap,row)
+                    if ACTIVE_STATUS.kind=="red":
+                        raise RuntimeError("SAP error: "+ACTIVE_STATUS.text)
+                    if i==2 and result=="review":
+                        if "CS01" not in review_notes(cell(row,11)):
+                            raise FieldVerificationError("CS01 review without a Save checkpoint.")
+                        bom_review=True
+                        writing=True
+                        _row_error(rows,has_bom,number,name,"Initial screen returned. Verify BOM before marking complete.",elapsed=None if invalid else CONTROL.now()-started)
+                        writing=False
+                        step(f"Row {number} · CS01 unconfirmed. Skipping remaining steps.")
+                        ACTIVE_STATUS=None
+                        SAVE_CHECKPOINT=None
+                        need_reset=name
+                        uncertain.add(material.upper())
+                        break
                     if result!="ok":
                         summary["error_200"]+=int(result=="error")
                         raise RuntimeError(f"SAP returned {result!r}. Check SAP and the log.")
                     if name not in review_notes(cell(row,11)):
                         raise RuntimeError("No save checkpoint recorded.")
                     writing=True
-                    write_progress(rows,has_bom,number,STEP_COMMENTS[i],i)
+                    status=ACTIVE_STATUS.success(i,material)
+                    elapsed = CONTROL.now() - started
+                    write_progress(rows,has_bom,number,status,i,elapsed=elapsed if not any(plan[i+1:]) else None)
+                    ACTIVE_STATUS=None
                     writing=False
                     summary[name.lower()]+=1
                     SAVE_CHECKPOINT=None
-                complete=True
+                if first_setup and not bom_review:
+                    name="Setup"
+                    for code in ("MM01","MM02"):
+                        if code not in first_setup.verified:
+                            first_setup.configure(sap,code,already_saved=True)
+                    first_setup.finish(row)
+                    setup_pending=False
+                if bom_review:
+                    # _row_error has already persisted the outstanding save and audit history.
+                    summary["review"]=summary.get("review",0)+1
+                    summary["failed"]+=1
+                    EVENTS.emit("failure",row=number,material=material,transaction="CS01",
+                                message="BOM save unconfirmed. Verify in SAP before retrying.",path="")
+                    step(f"Row {number} · Check BOM for {material}. No repeat save.")
+                else:
+                    complete=True
+            except AlreadyMaintained as exc:
+                summary["failed"]+=1
+                summary["duplicates"]=summary.get("duplicates",0)+1
+                summary["error_200"]+=1
+                shot=save_error_screenshot(number,"MM01")
+                ACTIVE_STATUS=None
+                SAVE_CHECKPOINT=None
+                # Preserve any unrelated save checkpoints. This path is pre-save.
+                if name!="MM01" or review_notes(cell(row,11)):
+                    raise FieldVerificationError("Unresolved save on this row. Check SAP before resuming.") from exc
+                _row_error(rows,has_bom,number,"MM01",MAINTAINED_STATUS,elapsed=None if invalid else CONTROL.now()-started)
+                EVENTS.emit("failure",row=number,material=material,transaction="MM01",
+                            message=MAINTAINED_STATUS,path=str(shot or ""))
+                step(f"Row {number} · {MAINTAINED_STATUS} · skipping remaining steps")
+                _leave_maintained(sap,exc.dialog)
+                if first_setup:
+                    from dataclasses import replace
+                    candidate=_next_setup_row(rows,number,SETTINGS)
+                    if candidate:
+                        n,next_row=candidate
+                        setup.use_pending(n,next_row)
+                        next_plan=setup.plan(rows,replace(SETTINGS,first_row=n,last_row=n))
+                        if len(next_plan)!=1 or next_plan[0][2]:
+                            raise ValueError(f"Check CSV row {n} before continuing setup.")
+                        retry_setup=n
+                        items[index:]=next_plan+[it for it in items[index:] if it[0]>n]
+                        summary["total"]=len(items)
+                        step(f"Continuing MM01 setup on row {n} · {cell(next_row,0)}")
+                    else:
+                        del items[index:]
+                        summary["total"]=index
+                        step("No further new materials in the setup range.")
             except AutomationStopped:
-                _row_error(rows,has_bom,number,name,"Stopped by user",True)
+                if not writing:
+                    _row_error(rows,has_bom,number,name,"Stopped by user",True,elapsed=None if invalid else CONTROL.now()-started)
                 raise
             except Exception as exc:
                 failed=True
                 summary["failed"]+=1
                 logger.exception("Row %s · %s · %s failed",number,material,name)
-                shot=save_error_screenshot(number,name)
+                shot=None if invalid else save_error_screenshot(number,name)
+                if ACTIVE_STATUS is not None and not writing and not isinstance(exc,OSError):
+                    try:
+                        ACTIVE_STATUS.observe(_capture_screen())
+                    except Exception:
+                        if writing:
+                            raise
+                        logger.debug("Final SAP message unavailable",exc_info=True)
                 if shot and hasattr(exc,"__dict__"):
                     exc.screenshot_saved=True
                     exc.screenshot_path=str(shot)
@@ -3632,25 +5890,45 @@ def run(settings=None, *, prepared=False):
                     exc.row_context=(number,material,name)
                 EVENTS.emit("failure",row=number,material=material,transaction=name,
                             message=str(exc),path=str(shot or ""))
-                if writing or isinstance(exc,(PermissionError,FileNotFoundError)):
+                if writing or isinstance(exc,OSError):
                     raise
-                _row_error(rows,has_bom,number,name,str(exc))
-                if not SETTINGS.continue_on_error or not isinstance(exc,(ValueError,RuntimeError,TimeoutError)) or type(exc).__name__=="FailSafeException":
+                detail=str(exc)
+                hwnd,title=foreground_title()
+                popup=(not invalid and hwnd!=sap._hWnd and bool(session_key(title)) and session_key(title)==session_key(sap.title))
+                if popup and title not in detail:
+                    detail=f"{title} - {detail}"
+                _row_error(rows,has_bom,number,name,detail,elapsed=None if invalid else CONTROL.now()-started)
+                if isinstance(exc,FieldVerificationError) and not popup:
+                    logger.error("Row %d held for verification. No next material will be started.",number)
                     raise
-                if shot is None:
+                if isinstance(exc,CS01Unverified):
+                    if (first_setup or hwnd!=sap._hWnd or not sap_in_front(sap)
+                            or not any(cs01_anchor(_capture_screen(),sap,page) for page in ("overview","initial"))):
+                        raise
+                    logger.warning("Row %d held at CS01. Completed steps preserved.",number)
+                skip_popup=popup or isinstance(exc,MaterialPopup)
+                if ((first_setup and name=="Setup") or (not SETTINGS.continue_on_error and not skip_popup)
+                        or not isinstance(exc,(ValueError,RuntimeError,TimeoutError)) or type(exc).__name__=="FailSafeException"):
+                    raise
+                if not invalid and shot is None:
                     raise RuntimeError("Error screenshot could not be saved. Check the logs folder.") from exc
                 if not invalid:
                     need_reset=name
                     uncertain.add(material.upper())
                 step(f"Row {number} failed at {name}. Remaining steps skipped.")
             finally:
+                ACTIVE_STATUS=None
                 SAVE_CHECKPOINT=None
                 summary["visited"]=index
                 if complete:
                     summary["processed"]+=1
-                EVENTS.emit("progress",done=index,total=len(items),success=summary["processed"],failed=summary["failed"])
+                    successful_seconds += elapsed
+                    logger.info("Row %d time taken %s",number,duration_text(elapsed))
+                average = successful_seconds / summary["processed"] if summary["processed"] else None
+                EVENTS.emit("progress",done=index,total=len(items),success=summary["processed"],
+                            failed=summary["failed"],average_seconds=average)
             CONTROL.checkpoint()
-            if not failed and SETTINGS.stop_after_success:
+            if complete and SETTINGS.stop_after_success:
                 break
     except AutomationStopped:
         summary["stopped"]=True
@@ -3659,9 +5937,13 @@ def run(settings=None, *, prepared=False):
         summary["stopped"]=True
         raise
     finally:
+        _worker.reminders = None
+        _worker.ocr_cache = None
+        _worker.field_read = None
         EVENTS.emit("state",state="idle")
         logger.info("Summary: %s",summary)
         CSV_SIGNATURE=None
+        ACTIVE_STATUS=None
         SAVE_CHECKPOINT=None
     return summary
 

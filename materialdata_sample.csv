@@ -1,15 +1,14 @@
 "AIF Extracted Material numbers 
-(required Master Data)",Material Description,Gross Weight,Net Weight,Unit of Weight,Date,Status,Reference material number ,Material group (level 4),logistics group (level 3),MRP Controller,Status,MM01,MMSC,CS01,CA01,MM02
-,,,,,,,,,,,,,,,,
-4G45555421,test,"41,012","41,012",G,20.03.2026,Ready for Master data creation,REF_ZTGN_1400_E,L_SONSTIGES,775,4YS,Error 200,,,,,
-3G0555217B,sample,604,600,G,03.08.2026,Ready for Master data creation,REF_ZTGN_1400_E,L_SONSTIGES,775,4YS,Production version E001 saved,MM01 done,MMSC done,CS01,CA01 done,MM02 done
-514823118,rfvevrev,807,800,G,03.08.2026,Ready for Master data creation,REF_ZTGN_1400_E,L_SONSTIGES,755,4YS,Stopped MM02 - MM02 Material could not be verified. | Review save MM01 - Expected one popup button 'Yes'. | Review save MMSC - MMSC save unconfirmed. Verify SAP before retrying. | Review save CS01 - CS01 lost focus or a dialog opened. Review SAP.,MM01 done,MMSC done,CS01,CA01 done,
-,,,,,,,,,,,,,,,,
-,,,,,,,,,,,,,,,,
-,,,,,,,,,,,,,,,,
-,,,,,,,,,,,,,,,,
-,,,,,,,,,,,,,,,,
-,,,,,,,,,,,,,,,,
-,,,,,,,,,,,,,,,,
-,,The data provided is for illustrative purposes only and does not represent actual data.,,,,,,,,,,,,,,
-,,,,,,,,,,,,,,,,
+(required Master Data)",Material Description,Gross Weight,Net Weight,Unit of Weight,Date,Current,Reference material number ,Material group (level 4),logistics group (level 3),MRP Controller,Status,MM01,MMSC,CS01,CA01,MM02,Actual Condition,Time taken
+,,,,,,,,,,,,,,,,,,
+1T3459854X,gtgtgthy5jilo8lkijh,523,522,G,03.08.2026,Ready for Master data creation,REF_ZT**_****_*,L_SON***,420,4TT,"Completed | [Check 2026-12-24 15:32:19 MM01] Material mismatch: CSV 152, OCR 123",Material created,Function carried out,Creating BOM for material 1T3459854X,Routing was saved with group 5002*** and material 1T3459854X.,Material ****** changed,Done,0:02:54
+6KK802483Y,tgtg g45g4g,"1,788","1,788",KG,03.08.2026,Ready for Master data creation,REF_ZT**_****_*,L_SON***,420,4TT,Completed,Material created,Function carried out,Creating BOM for material ******,Routing was saved with group 5002*** and material ******.,Material ****** changed,Done,0:02:47
+6LBA802556,trtrttrg,498,498,G,03.08.2026,Ready for Master data creation,REF_ZT**_****_*,L_SON***,420,4TT,Completed,Material created,Function carried out,‘Creating BOM for material ******,Routing was saved with group 50023*** and material ******.,Material ****** changed,Done,0:02:49
+6JJ5A802552,nthngfbfdb,502,502,G,03.08.2026,Ready for Master data creation,REF_ZT**_****_*,L_SON***,420,4TT,Completed,Material created,Function carried out,‘Creating BOM for material ******,Routing was saved with group 5002***6 and material ******.,Material ****** changed,Done,0:02:51
+6FA8vv42503713,nnhnhtn,598,598,G,03.08.2026,Ready for Master data creation,REF_ZT**_****_*,L_SON***,420,4TT,Completed,Material created,Function carried out,Creating BOM for material ******,Routing was saved with group 50***** and material ******.,Material ****** changed,Done,0:02:54
+,,,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,,,
+,,,,,,,,,,,,,,,,,,
+,,The data provided is for illustrative purposes only and does not represent actual data.,,,,,,,,,,,,,,,,

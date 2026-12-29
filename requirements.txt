@@ -1,7 +1,15 @@
-pyautogui
-pygetwindow
+# VW_FillFast v48 | Windows desktop | Python 3.11 recommended
+# Install with .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# SAP GUI, Tkinter (Python installer) and Tesseract with eng are separate.
+# Direct dependencies only. Capture exact versions after validating a workstation.
+
+# Keyboard, mouse, SAP windows and clipboard
+PyAutoGUI
+PyGetWindow
 pyperclip
-pillow
+
+# Screenshots, Tk preview, OCR and image matching
+Pillow
 pytesseract
 opencv-python
 numpy

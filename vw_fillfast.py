@@ -1,5 +1,7 @@
 """VW_FillFast | Windows SAP material automation. Run python vw_fillfast.py."""
 import csv
+import io
+import tempfile
 import json
 import ctypes
 import logging
@@ -18,6 +20,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageTk
 
 import main as core
+import defult
 
 
 SETTINGS_FILE = core.BASE_DIR / "control_panel_settings.json"
@@ -38,10 +41,14 @@ LEVEL_COLORS={"DEBUG":MUTED,"INFO":WHITE,"WARNING":"#ffd176","ERROR":"#ff8d9e","
 STATUS_TAGS={"running":"#344685","error":"#582639","success":"#13463f","failed":"#532f29","stopped":"#363e50","partial":"#233e68"}
 
 
-def status_tag(status):
+def status_tag(status,condition=""):
     text = status.casefold()
     if text.startswith("running"):
         return "running"
+    if condition.casefold()=="suspected":
+        return "error"
+    if condition.casefold()=="done":
+        return "success"
     if "review save " in text or text.startswith(("error","stopped ")):
         return "error"
     if text in (core.MM02_DONE_STATUS.casefold(),core.CA01_DONE_STATUS.casefold(),core.CS01_DONE_STATUS.casefold(),core.MMSC_DONE_STATUS.casefold()) or text in ("created", "classification entered"):
@@ -58,7 +65,7 @@ def status_tag(status):
 class ControlPanel(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("VW_FillFast")
+        self.title("VW_FillFast · v48")
         self.geometry(f"{min(1360,self.winfo_screenwidth()-24)}x{min(860,self.winfo_screenheight()-85)}")
         self.configure(bg=BG)
         self.minsize(920, 590)
@@ -100,12 +107,25 @@ class ControlPanel(tk.Tk):
         self.var_run_mm02 = tk.BooleanVar(value=False)
         self.var_run_ca01 = tk.BooleanVar(value=False)
         self.var_ca01_status = tk.StringVar(value="4")
-        self.var_setup = tk.BooleanVar(value=False)
+        self._dirty=False
+        self._table_path=None
+        self._hint=tk.StringVar(value="Click a material to copy • Double-click any cell to edit")
+        self.var_all_codes = tk.BooleanVar(value=False)
         self.var_ca01_reference = tk.StringVar(value=core.CA01_REFERENCE)
         self.var_rows_per_page = tk.IntVar(value=10)
         self.var_class_next = tk.StringVar(value="")
         self.var_first_row = tk.IntVar(value=core.FIRST_DATA_ROW)
         self.var_last_row = tk.IntVar(value=0)
+        self._chosen=None
+        self._scope=tk.StringVar(value="CSV rows")
+        self._column_filters={}
+        self._filter_file=None
+        self._filter_text=tk.StringVar()
+        self._filter_condition=tk.StringVar(value="All")
+        self._visible_count=tk.StringVar()
+        self._rows=[]
+        for var in (self.var_first_row,self.var_last_row,self.var_csv):
+            var.trace_add("write",self._clear_selection)
         self.var_timeout = tk.IntVar(value=int(core.SCREEN_TIMEOUT))
         self.var_stop_after_success = tk.BooleanVar(value=False)
         self.var_skip_done = tk.BooleanVar(value=False)
@@ -131,6 +151,7 @@ class ControlPanel(tk.Tk):
         self.var_continue.trace_add("write",lambda *_:self.var_policy.set("Log error and skip remaining steps" if self.var_continue.get() else "Stop the batch on error"))
         self.var_summary=tk.StringVar(value="Ready")
         self.failures={}
+        self.var_average=tk.StringVar(value="Average per material  —")
         self.var_ok=tk.StringVar(value="0")
         self.var_bad=tk.StringVar(value="0")
         self.var_left=tk.StringVar(value="0")
@@ -157,11 +178,13 @@ class ControlPanel(tk.Tk):
                         indicatormargin=(0,2,8,2),padding=(0,3))
         style.map("TCheckbutton",background=[("active",PANEL)],foreground=[("active",CYAN)],
                   indicatorbackground=[("selected",CYAN),("active",EDGE)])
+        style.configure("Setup.TCheckbutton",foreground=CYAN)
+        style.configure("Optional.TCheckbutton",foreground=MUTED)
         style.configure("TNotebook",background=BG,borderwidth=0,tabmargins=0)
         style.configure("TNotebook.Tab",padding=(17,8),background=BG,foreground=MUTED,borderwidth=0)
         style.map("TNotebook.Tab",background=[("selected",EDGE),("active",PANEL)],
                   foreground=[("selected",CYAN),("active",WHITE)])
-        style.configure("Treeview",background=DEEP,fieldbackground=DEEP,rowheight=30,borderwidth=0)
+        style.configure("Treeview",foreground=WHITE,font=("Segoe UI",10),background=DEEP,fieldbackground=DEEP,rowheight=30,borderwidth=0)
         style.map("Treeview",background=[("selected",ACCENT)],foreground=[("selected","white")])
         style.configure("Treeview.Heading",background=EDGE,foreground=WHITE,padding=(5,7),borderwidth=0)
         style.map("Treeview.Heading",background=[("active",ACCENT)])
@@ -180,7 +203,7 @@ class ControlPanel(tk.Tk):
         foot=tk.Frame(self,bg=BG,padx=18,pady=6)
         foot.pack(side="bottom",fill="x")
         self._label(foot,"-By Kiran Pandit",10,CYAN,True).pack(side="right")
-        self._label(foot,self.var_sap,9,MUTED).pack(side="left")
+
         self._label(foot,self.var_tesseract,9,MUTED).pack(side="left",padx=18)
         self._label(foot,"Ctrl+Alt+P  Pause / Resume      Ctrl+Alt+S  Stop",9,MUTED).pack(side="left")
         controls=tk.Frame(self,bg=PANEL,padx=14,pady=10)
@@ -194,7 +217,12 @@ class ControlPanel(tk.Tk):
         self.btn_stop.configure(state="disabled")
         self._button(controls,"Logs folder",lambda:self._open_path(core.LOG_DIR)).pack(side="right")
         self._button(controls,"Screenshot",self._screenshot_now).pack(side="right",padx=8)
-        self._label(controls,self.var_summary,10,MUTED).pack(side="left",padx=8)
+        note=self._label(controls,"Supported Language SAP - English",9,CYAN)
+        note.configure(wraplength=210,anchor="e",justify="right")
+        note.pack(side="right",padx=(6,10))
+        summary=self._label(controls,self.var_summary,10,MUTED)
+        summary.configure(anchor="w",width=1)
+        summary.pack(side="left",fill="x",expand=True,padx=6)
         self.tabs=ttk.Notebook(self)
         self.tabs.pack(fill="both",expand=True,padx=16,pady=(8,10))
         dashboard=tk.Frame(self.tabs,bg=BG)
@@ -204,15 +232,22 @@ class ControlPanel(tk.Tk):
         for widget,title in ((dashboard,"Overview"),(table_frame,"Materials"),(log_frame,"Activity log"),(config,"SAP settings")):
             self.tabs.add(widget,text=title)
         dashboard.columnconfigure(1,weight=1)
-        dashboard.rowconfigure(1,weight=1)
+        dashboard.rowconfigure(2,weight=1)
+        connection=tk.Frame(dashboard,bg=PANEL,padx=14,pady=7)
+        connection.grid(row=0,column=0,columnspan=2,sticky="ew",pady=(8,0))
+        self._label(connection,"SAP connection",10,WHITE,True).pack(side="left",padx=(0,14))
+        self.sap_badge=self._label(connection,self.var_sap,10,CYAN,True)
+        self.sap_badge.pack(side="right",padx=(14,2))
+        self.session_box=ttk.Combobox(connection,textvariable=self.var_sap_session,state="readonly",width=22)
+        self.session_box.pack(side="left",expand=True,fill="x")
         source=tk.Frame(dashboard,bg=PANEL,padx=14,pady=9)
-        source.grid(row=0,column=0,columnspan=2,sticky="ew",pady=(8,10))
+        source.grid(row=1,column=0,columnspan=2,sticky="ew",pady=(8,10))
         self._label(source,"Source CSV",10,WHITE,True).pack(side="left",padx=(0,12))
         for title,action in (("Open",lambda:self._open_path(self.var_csv.get())),("Reload",self._load_csv_table),("Browse",self._browse_csv)):
             self._button(source,title,action).pack(side="right",padx=(6,0))
         ttk.Entry(source,textvariable=self.var_csv,width=18).pack(side="left",fill="x",expand=True)
         side=tk.Frame(dashboard,bg=PANEL)
-        side.grid(row=1,column=0,sticky="nsew",padx=(0,10))
+        side.grid(row=2,column=0,sticky="nsew",padx=(0,10))
         railview=tk.Canvas(side,bg=PANEL,bd=0,highlightthickness=0,width=320,height=1)
         scrollbar=ttk.Scrollbar(side,orient="vertical",command=railview.yview)
         railview.configure(yscrollcommand=scrollbar.set)
@@ -226,17 +261,27 @@ class ControlPanel(tk.Tk):
         rail.bind("<Configure>",fit_rail)
         railview.bind("<Configure>",lambda e:railview.itemconfigure(window,width=e.width))
         self._label(rail,"Transaction sequence",12,WHITE,True).pack(anchor="w")
-        # Reserved for the first-run defult.py workflow. No SAP action yet.
-        self.setup_button=ttk.Checkbutton(rail,text="SAP CHECK AND SETUP",
-                                          variable=self.var_setup,state="disabled")
-        self.setup_button.pack(anchor="w",pady=(2,1))
-        for i,(key,label) in enumerate([("mm01","Create material"),("mmsc","Storage locations"),("cs01","Material BOM"),("ca01","Create routing"),("mm02","MRP 4 · Save E001")],1):
+        self._label(rail,"Defaults save during the first MM01\nand MM02 in each batch.",9,MUTED).pack(anchor="w",pady=4)
+        tk.Frame(rail,bg=EDGE,height=1).pack(fill="x",pady=3)
+        self.all_codes_button=ttk.Checkbutton(rail,text="Select all T-codes",
+            variable=self.var_all_codes,command=self._toggle_all_codes)
+        self.all_codes_button.pack(anchor="w",pady=(1,3))
+        codes=(("mm01","Create material"),("mmsc","Storage locations"),("cs01","Material BOM"),
+               ("ca01","Create routing"),("mm02","MRP 4 · Save E001"))
+        self.code_vars=[getattr(self,"var_run_"+key) for key,_ in codes]
+        self.code_buttons=[]
+        for i,(key,label) in enumerate(codes,1):
             line=tk.Frame(rail,bg=PANEL)
             line.pack(fill="x",pady=1)
-            ttk.Checkbutton(line,text=f"{key.upper()}    {label}",variable=getattr(self,"var_run_"+key)).pack(side="left")
+            var=self.code_vars[i-1]
+            button=ttk.Checkbutton(line,text=f"{key.upper()}    {label}",variable=var)
+            button.pack(side="left")
+            self.code_buttons.append(button)
+            var.trace_add("write",self._sync_all_codes)
             self._label(line,"LMNOPQ"[i],9,MUTED,True).pack(side="right",padx=(18,2))
         tk.Frame(rail,bg=EDGE,height=1).pack(fill="x",pady=8)
-        self._label(rail,"CSV row range",11,WHITE,True).pack(anchor="w")
+        self._sync_all_codes()
+        self._label(rail,self._scope,11,WHITE,True).pack(anchor="w")
         rng=tk.Frame(rail,bg=PANEL)
         rng.pack(fill="x",pady=5)
         for title,var,lo in (("From",self.var_first_row,core.FIRST_DATA_ROW),("To",self.var_last_row,0)):
@@ -249,10 +294,9 @@ class ControlPanel(tk.Tk):
         self._label(rail,self.var_policy,9,CYAN).pack(anchor="w")
         ttk.Checkbutton(rail,text="Stop after first success",variable=self.var_stop_after_success).pack(anchor="w",pady=(4,0))
         ttk.Checkbutton(rail,text="Skip rows with a comment in L",variable=self.var_skip_done).pack(anchor="w")
-        for child in [rail,*rail.winfo_children()]:
-            child.bind("<MouseWheel>",lambda e:railview.yview_scroll(-1 if e.delta>0 else 1,"units"))
+        railview.configure(yscrollincrement=16)
         main=tk.Frame(dashboard,bg=BG)
-        main.grid(row=1,column=1,sticky="nsew")
+        main.grid(row=2,column=1,sticky="nsew")
         stats=tk.Frame(main,bg=BG)
         stats.pack(fill="x")
         for n,(title,value,color) in enumerate([("PROGRESS",self.var_progress_text,WHITE),("COMPLETED",self.var_ok,CYAN),("FAILED",self.var_bad,"#ff92a7"),("REMAINING",self.var_left,"#bbacff")]):
@@ -263,7 +307,10 @@ class ControlPanel(tk.Tk):
             self._label(card,value,17,color,True).pack(anchor="w")
         cur=tk.Frame(main,bg=PANEL,padx=14,pady=9)
         cur.pack(fill="x",pady=9)
-        self._label(cur,self.var_current,10,CYAN,True).pack(anchor="w")
+        current_line=tk.Frame(cur,bg=PANEL)
+        current_line.pack(fill="x")
+        self._label(current_line,self.var_average,10,WHITE,True).pack(side="right",padx=(8,0))
+        self._label(current_line,self.var_current,10,CYAN,True).pack(side="left",anchor="w")
         step=self._label(cur,self.var_step,11,WHITE,True)
         step.configure(anchor="w",width=1)
         step.pack(fill="x",pady=(3,8))
@@ -283,7 +330,21 @@ class ControlPanel(tk.Tk):
         self.preview.bind("<Enter>",self._zoom_start)
         self.preview.bind("<Leave>",self._zoom_end)
         self.preview.bind("<Configure>",lambda e:setattr(self,"_shown_at",0))
-        self._settings_page(config)
+        settings_view=tk.Canvas(config,bg=PANEL,highlightthickness=0,bd=0,yscrollincrement=16)
+        settings_bar=ttk.Scrollbar(config,orient="vertical",command=settings_view.yview)
+        settings_view.configure(yscrollcommand=settings_bar.set)
+        settings_bar.pack(side="right",fill="y")
+        settings_view.pack(side="left",fill="both",expand=True)
+        form=tk.Frame(settings_view,bg=PANEL)
+        form_id=settings_view.create_window(0,0,window=form,anchor="nw")
+        self._settings_page(form)
+        def size_form(event):
+            width=settings_view.winfo_width()
+            height=max(form.winfo_reqheight(),settings_view.winfo_height())
+            settings_view.itemconfigure(form_id,width=width,height=height)
+            settings_view.configure(scrollregion=(0,0,width,height))
+        settings_view.bind("<Configure>",size_form)
+        form.bind("<Configure>",size_form)
         errors=tk.Frame(self.tabs,bg=PANEL,padx=12,pady=12)
         self.tabs.add(errors,text="Errors (0)")
         self.errors_page=errors
@@ -300,35 +361,68 @@ class ControlPanel(tk.Tk):
         sy=ttk.Scrollbar(errors,command=self.errors.yview)
         self.errors.configure(yscrollcommand=sy.set)
         sy.pack(side="right",fill="y")
+        sx=ttk.Scrollbar(errors,orient="horizontal",command=self.errors.xview)
+        self.errors.configure(xscrollcommand=sx.set)
+        sx.pack(side="bottom",fill="x")
         self.errors.pack(fill="both",expand=True)
         bar=tk.Frame(table_frame,bg=PANEL)
         bar.pack(fill="x",pady=(0,10))
-        self._label(bar,"Material queue",12,WHITE,True).pack(side="left")
-        self._button(bar,"Reload",self._load_csv_table).pack(side="right")
-        self._button(bar,"Use selected row range",self._use_rows).pack(side="right",padx=8)
-        self._label(bar,"Select rows to set From and To",9,MUTED).pack(side="right",padx=8)
-        columns = ("row", "material", "description", "gross", "net", "unit", "reference", "level3", "level4", "status", "mm01","mmsc","cs01","ca01","mm02")
-        self.table = ttk.Treeview(table_frame, columns=columns, show="headings", height=10)
-        headings = {
-            "row": ("Row", 50), "material": ("Material (A)", 110), "description": ("Description (B)", 150),
-            "gross": ("Gross (C)", 70), "net": ("Net (D)", 70), "unit": ("Unit (E)", 55),
-            "reference": ("Reference (H)", 140), "level3": ("Level 3 (J)", 75), "level4": ("Level 4 (I)", 100),
-            "status": ("Comment (L)", 300), "mm01":("MM01 (M)",110),"mmsc":("MMSC (N)",110),"cs01":("CS01 (O)",110),"ca01":("CA01 (P)",110),"mm02":("MM02 (Q)",110),
-        }
-        for key, (text, width) in headings.items():
-            self.table.heading(key, text=text)
-            self.table.column(key, width=width, anchor="w", stretch=key in ("description", "status"))
+        self._label(bar,"Materials",12,WHITE,True).pack(side="left")
+        self.save_csv_button=self._button(bar,"Save CSV",self._save_table,CYAN,BG)
+        self.save_csv_button.pack(side="right")
+        self._button(bar,"Reload",self._load_csv_table).pack(side="right",padx=6)
+        self._button(bar,"Use selected rows",self._use_rows).pack(side="right")
+        filters=tk.Frame(table_frame,bg=PANEL)
+        filters.pack(fill="x",pady=(0,8))
+        self._label(filters,"Search",9,MUTED).pack(side="left")
+        ttk.Entry(filters,textvariable=self._filter_text,width=22).pack(side="left",padx=8,fill="x",expand=True)
+        ttk.Combobox(filters,textvariable=self._filter_condition,state="readonly",width=13,
+                     values=("All","Suspected","Done","Pending")).pack(side="left")
+        self._button(filters,"Clear all",self._reset_filters).pack(side="left",padx=6)
+        self._label(filters,self._visible_count,9,WHITE,True).pack(side="right")
+        self._button(bar,"Select visible",self._select_visible).pack(side="right",padx=6)
+        self._label(table_frame,self._hint,9,CYAN).pack(anchor="w",pady=(0,8))
+        self._value=tk.StringVar()
+        ttk.Entry(table_frame,textvariable=self._value,state="readonly").pack(fill="x",pady=(0,8))
+        self._titles=("Material","Description","Gross weight","Net weight","Unit","Column F","Column G",
+                      "Reference","Level 4","Level 3","MRP controller","Status and notes",
+                      "MM01","MMSC","CS01","CA01","MM02","Actual Condition",core.TIME_HEADER)
+        widths=(190,285,145,145,95,155,155,210,140,140,165,420,235,235,235,235,235,185,160)
+        grid=tk.Frame(table_frame,bg=DEEP,width=400,height=180)
+        grid.pack(fill="both",expand=True)
+        grid.grid_propagate(False)
+        grid.grid_columnconfigure(0,weight=1)
+        grid.grid_rowconfigure(0,weight=1)
+        self.table=ttk.Treeview(grid,columns=("row",*tuple("ABCDEFGHIJKLMNOPQRS")),show="headings",height=10)
+        self._headers=list(self._titles)
+        self.table.heading("row",text="Row")
+        self.table.column("row",width=62,stretch=False)
+        for i,key in enumerate("ABCDEFGHIJKLMNOPQRS"):
+            self.table.heading(key,anchor="w",command=lambda index=i:self._column_menu(index))
+            self.table.column(key,width=widths[i],minwidth=80,anchor="w",stretch=False)
+        self._update_headings()
+        self.table.bind("<ButtonRelease-1>",self._copy_material)
+        self.table.bind("<Button-3>",self._heading_menu)
+        self.table.bind("<Double-1>",self._edit_cell)
         for tag, color in STATUS_TAGS.items():
             self.table.tag_configure(tag, background=color)
-        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
-        self.table.configure(yscrollcommand=scroll.set)
-        xscroll=ttk.Scrollbar(table_frame,orient="horizontal",command=self.table.xview)
-        self.table.configure(xscrollcommand=xscroll.set)
-        xscroll.pack(side="bottom",fill="x")
-        self.table.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="left", fill="y")
-
-        self.table.configure(displaycolumns=("row","material","status","mm01","mmsc","cs01","ca01","mm02","description","gross","net","unit","reference","level3","level4"))
+        # Reserve both tracks before laying out the wide, fixed-width table.
+        for axis in ("Vertical","Horizontal"):
+            key="Materials."+axis+".TScrollbar"
+            style.configure(key,width=18,arrowsize=18,background="#6383a9",
+                            troughcolor=DEEP,arrowcolor=WHITE,borderwidth=0)
+            style.map(key,background=[("active",CYAN),("pressed",ACCENT)])
+        sy=ttk.Scrollbar(grid,orient="vertical",command=self.table.yview,style="Materials.Vertical.TScrollbar")
+        sx=ttk.Scrollbar(grid,orient="horizontal",command=self.table.xview,style="Materials.Horizontal.TScrollbar")
+        self.table.configure(yscrollcommand=sy.set,xscrollcommand=sx.set)
+        self.table.grid(row=0,column=0,sticky="nsew")
+        sy.grid(row=0,column=1,sticky="ns")
+        sx.grid(row=1,column=0,sticky="ew")
+        self.table.bind("<Control-a>",self._select_visible)
+        self.bind("<Control-s>",lambda e:self._save_table() if self.tabs.index("current")==1 else None)
+        for var in (self._filter_text,self._filter_condition):
+            var.trace_add("write",self._filter_changed)
+        self.table.configure(displaycolumns=("row",*tuple("ASRLMNOPQBCDEHIJKFG")))
         actions=ttk.Frame(log_frame)
         actions.pack(fill="x",pady=(0,8))
         self._button(actions,"Export log",self._export_log).pack(side="right")
@@ -358,15 +452,15 @@ class ControlPanel(tk.Tk):
         for level, color in LEVEL_COLORS.items():
             self.log.tag_configure(level, foreground=color)
         self.log.tag_configure("match", background="#744e26")
+        self._scroll_pages=(railview,self.table,self.log,settings_view,self.errors)
+        self._install_wheel(self)
 
 
 
     def _settings_page(self,parent):
         parent.columnconfigure(1,weight=1)
         parent.columnconfigure(3,weight=1)
-        self._label(parent,"SAP connection",12,CYAN,True).grid(row=0,column=0,sticky="w")
-        self.session_box=ttk.Combobox(parent,textvariable=self.var_sap_session,state="readonly")
-        self.session_box.grid(row=0,column=1,columnspan=3,sticky="ew",pady=6)
+        self._label(parent,"Material settings",12,CYAN,True).grid(row=0,column=0,columnspan=2,sticky="w",pady=6)
         for i,(title,var) in enumerate([("Industry",self.var_industry),("Material type",self.var_material_type),("Plant",self.var_plant),("MRP status",self.var_mrp_status),("CA01 reference",self.var_ca01_reference),("Classification next",self.var_class_next),("Timeout (seconds)",self.var_timeout),("Locations per page",self.var_rows_per_page)]):
             r,col=1+i//2,2*(i%2)
             self._label(parent,title,10,MUTED).grid(row=r,column=col,sticky="w",padx=(12 if col else 0,10))
@@ -421,12 +515,238 @@ class ControlPanel(tk.Tk):
             self.var_skip_done.set(False)
             self.tabs.select(0)
 
+    def _clear_selection(self,*_):
+        self._chosen=None
+        self._scope.set("CSV rows")
+
     def _use_rows(self):
         numbers=sorted(map(int,self.table.selection()))
-        if numbers:
-            self.var_first_row.set(numbers[0])
-            self.var_last_row.set(numbers[-1])
-            self.tabs.select(0)
+        if not numbers:
+            self._hint.set("Select one or more rows first.")
+            return
+        if self._table_path!=Path(self.var_csv.get()).resolve():
+            messagebox.showwarning("CSV changed","Reload the selected file first.",parent=self)
+            return
+        self.var_first_row.set(numbers[0])
+        self.var_last_row.set(numbers[-1])
+        self._chosen={n:core.cell(self._rows[n-1],0) for n in numbers}
+        self._scope.set(f"CSV rows · {len(numbers)} selected")
+        self.var_skip_done.set(False)
+        self.tabs.select(0)
+
+    def _install_wheel(self,root,local=None):
+        # Bind before widget classes so one gesture cannot scroll twice or
+        # change a T-code option, spinbox, or SAP session unintentionally.
+        def route(event):
+            if local is not None:
+                return self._wheel(event,local)
+            try:
+                under=self.winfo_containing(event.x_root,event.y_root)
+                if under is None or under.winfo_toplevel()!=self:
+                    return
+                view=self._scroll_pages[self.tabs.index("current")]
+                if under is self.locations_text:
+                    first,last=self.locations_text.yview()
+                    up=event.num==4 or event.delta>0
+                    if (up and first>0) or (not up and last<1):
+                        view=self.locations_text
+                return self._wheel(event,view)
+            except (tk.TclError,KeyError):
+                return "break"
+        def attach(widget):
+            for name in ("<MouseWheel>","<Button-4>","<Button-5>"):
+                widget.bind(name,route,add="+")
+            for child in widget.winfo_children():
+                if not isinstance(child,tk.Toplevel):
+                    attach(child)
+        attach(root)
+
+    def _wheel(self,event,view):
+        if event.num in (4,5):
+            ticks=1 if event.num==4 else -1
+        else:
+            ticks=event.delta
+            if not ticks:
+                return "break"
+        sideways=bool(event.state & 1)
+        magnitude=1 if abs(ticks)<120 else min(12,3*abs(ticks)//120)
+        amount=-magnitude if ticks>0 else magnitude
+        if sideways:
+            view.xview_scroll(amount*2,"units")
+        else:
+            view.yview_scroll(amount,"units")
+            if view is self.log and amount<0 and self.var_autoscroll.get():
+                self.var_autoscroll.set(False)
+        return "break"
+
+    def _update_headings(self):
+        for i,title in enumerate(self._headers):
+            key=chr(65+i)
+            marker="●" if i in self._column_filters else "▾"
+            self.table.heading(key,text=f"{marker}  {key}  {title}")
+
+    def _heading_menu(self,event):
+        if self.table.identify_region(event.x,event.y)=="heading":
+            col=self.table.identify_column(event.x)
+            if col and col!="#0":
+                key=str(self.table.column(col,"id"))
+                if key in tuple("ABCDEFGHIJKLMNOPQRS"):
+                    self._column_menu(ord(key)-65)
+        return "break"
+
+    def _column_menu(self,index):
+        if self.state!="idle" or not self._rows:
+            return
+        from collections import Counter
+        counts=Counter(core.cell(row,index) for row in self._rows[core.FIRST_DATA_ROW-1:]
+                       if core.cell(row,0))
+        ordered=sorted(counts,key=str.casefold)
+        active=self._column_filters.get(index)
+        chosen=set(ordered if active is None else active).intersection(counts)
+        popup=tk.Toplevel(self)
+        popup.title(f"Filter {chr(65+index)}  •  {self._headers[index]}")
+        popup.transient(self)
+        popup.configure(bg=PANEL,padx=12,pady=12)
+        popup.minsize(350,310)
+        popup.columnconfigure(0,weight=1)
+        popup.rowconfigure(3,weight=1)
+        self._label(popup,"Filter by value",11,WHITE,True).grid(row=0,column=0,sticky="w")
+        search=tk.StringVar(master=popup)
+        entry=ttk.Entry(popup,textvariable=search)
+        entry.grid(row=1,column=0,sticky="ew",pady=8)
+        options=tk.Frame(popup,bg=PANEL)
+        options.grid(row=2,column=0,sticky="ew",pady=(0,6))
+        count=tk.StringVar(master=popup)
+        self._label(options,count,9,CYAN).pack(side="right")
+        box=tk.Frame(popup,bg=DEEP)
+        box.grid(row=3,column=0,sticky="nsew")
+        box.grid_columnconfigure(0,weight=1)
+        box.grid_rowconfigure(0,weight=1)
+        listing=tk.Listbox(box,selectmode="browse",exportselection=False,width=38,height=10,
+                           bg=DEEP,fg=WHITE,selectbackground=ACCENT,selectforeground=WHITE,
+                           highlightthickness=0,bd=0,font=("Segoe UI",10),activestyle="none")
+        y=ttk.Scrollbar(box,orient="vertical",command=listing.yview)
+        x=ttk.Scrollbar(box,orient="horizontal",command=listing.xview)
+        listing.configure(yscrollcommand=y.set,xscrollcommand=x.set)
+        listing.grid(row=0,column=0,sticky="nsew")
+        y.grid(row=0,column=1,sticky="ns")
+        x.grid(row=1,column=0,sticky="ew")
+        actions=tk.Frame(popup,bg=PANEL)
+        actions.grid(row=4,column=0,sticky="ew",pady=(10,0))
+        shown=[]
+        edited=False
+        def selection():
+            if search.get().strip() and not edited:
+                return set(shown)
+            return chosen
+        def show(*_,reset=False):
+            pos=listing.yview()[0]
+            query=search.get().strip().casefold()
+            shown[:]=[v for v in ordered if query in (v or "(Blank)").casefold()]
+            listing.delete(0,"end")
+            checked=selection()
+            for value in shown:
+                label=" ".join(value.split()) or "(Blank)"
+                listing.insert("end",f"  {'☑' if value in checked else '☐'}   {label}   ({counts[value]})")
+            listing.yview_moveto(0 if reset else pos)
+            count.set(f"{len(checked)} selected")
+            apply_btn.configure(state="normal" if checked else "disabled")
+        def toggle(event):
+            nonlocal edited,chosen
+            if shown:
+                n=listing.nearest(event.y) if event.type==tk.EventType.ButtonPress else listing.index("active")
+                if 0<=n<len(shown):
+                    chosen=selection()
+                    edited=True
+                    chosen.symmetric_difference_update([shown[n]])
+                    show()
+                    listing.activate(n)
+                    listing.selection_set(n)
+                    listing.focus_set()
+            return "break"
+        def choose(values):
+            nonlocal edited
+            edited=True
+            chosen.clear()
+            chosen.update(values)
+            show()
+        def finish(values):
+            if values is not None and not values:
+                return
+            if values is None or len(values)==len(ordered):
+                self._column_filters.pop(index,None)
+            else:
+                self._column_filters[index]=frozenset(values)
+            popup.destroy()
+            self._update_headings()
+            self._render_rows()
+        self._button(options,"Only shown",lambda:choose(shown)).pack(side="left")
+        self._button(options,"None",lambda:choose(())).pack(side="left",padx=4)
+        self._button(actions,"Clear column",lambda:finish(None)).pack(side="left")
+        apply_btn=self._button(actions,"Apply",lambda:finish(selection()),CYAN,BG)
+        apply_btn.pack(side="right")
+        self._button(actions,"Cancel",popup.destroy).pack(side="right",padx=6)
+        listing.bind("<Button-1>",toggle)
+        listing.bind("<space>",toggle)
+        popup.bind("<Escape>",lambda e:popup.destroy())
+        entry.bind("<Return>",lambda e:finish(selection()))
+        search.trace_add("write",lambda *_:show(reset=True))
+        self._install_wheel(popup,listing)
+        show(reset=True)
+        popup.update_idletasks()
+        px,py=self.winfo_pointerxy()
+        x0=max(0,min(px-18,self.winfo_screenwidth()-popup.winfo_reqwidth()-20))
+        y0=max(0,min(py+12,self.winfo_screenheight()-popup.winfo_reqheight()-80))
+        popup.geometry(f"+{x0}+{y0}")
+        popup.grab_set()
+        entry.focus_set()
+
+    def _select_visible(self,event=None):
+        items=self.table.get_children()
+        if items:
+            self.table.selection_set(items)
+            self._hint.set(f"{len(items)} selected • Click Use selected rows to apply to the batch")
+        return "break"
+
+    def _reset_filters(self):
+        self._column_filters.clear()
+        self._update_headings()
+        self._filter_text.set("")
+        self._filter_condition.set("All")
+
+    def _filter_changed(self,*_):
+        if self.state=="idle":
+            self._render_rows()
+
+    def _render_rows(self):
+        self.table.delete(*self.table.get_children())
+        query=self._filter_text.get().strip().casefold()
+        wanted=self._filter_condition.get()
+        total=shown=bad=0
+        for n,row in enumerate(self._rows,1):
+            if n<core.FIRST_DATA_ROW or not core.cell(row,0):
+                continue
+            total+=1
+            condition=core.cell(row,17).capitalize() or "Pending"
+            bad+=int(condition=="Suspected")
+            if any(core.cell(row,i) not in allowed for i,allowed in self._column_filters.items()):
+                continue
+            if wanted!="All" and condition!=wanted:
+                continue
+            if query and query not in (" ".join([str(n)]+row[:19])).casefold():
+                continue
+            shown+=1
+            self.table.insert("","end",iid=str(n),values=[n]+(row+[""]*19)[:19],
+                              tags=(status_tag(core.cell(row,11),condition),))
+        self._visible_count.set(f"{shown} / {total} shown   •   {bad} suspected")
+        self._value.set("")
+        if wanted!="All" or query or self._column_filters:
+            keys=", ".join(chr(65+i) for i in sorted(self._column_filters))
+            prefix=("Columns "+keys+"  •  ") if keys else ""
+            self._hint.set(prefix+"View only  •  Select visible, then Use selected rows to run this list")
+        elif not self._dirty:
+            self._hint.set("Click a heading to filter • Click a material to copy • Double-click to edit • Shift + wheel scrolls sideways")
+        return total
 
     def _label(self,parent,text,size=10,color=WHITE,bold=False):
         kw={"textvariable":text} if isinstance(text,tk.Variable) else {"text":text}
@@ -473,6 +793,11 @@ class ControlPanel(tk.Tk):
         self.mini_pause.pack(side="right",padx=6)
         self.mini_pause.configure(width=7,pady=2)
         self.mini_stop.configure(pady=2)
+        counts=tk.Frame(shell,bg=DEEP,padx=6,pady=2)
+        counts.pack(fill="x",pady=(4,0))
+        for label,var,color in (("Done",self.var_ok,CYAN),("Failed",self.var_bad,"#ff98aa"),("Left",self.var_left,WHITE)):
+            self._label(counts,label,9,MUTED).pack(side="left",padx=(4,3))
+            self._label(counts,var,10,color,True).pack(side="left",padx=(0,14))
         self.overlay_step=tk.StringVar()
         self._label(shell,self.overlay_step,9,WHITE).pack(anchor="w",pady=(3,0))
         self.overlay_detail=self._label(shell,self.var_step,9,MUTED)
@@ -592,6 +917,7 @@ class ControlPanel(tk.Tk):
             industry=self.var_industry.get().strip(),
             material_type=self.var_material_type.get().strip(),
             first_row=self.var_first_row.get(),
+            selected_rows=dict(self._chosen) if self._chosen else None,
             last_row=last_row,
             stop_after_success=self.var_stop_after_success.get(),
             continue_on_error=self.var_continue.get(),
@@ -644,6 +970,7 @@ class ControlPanel(tk.Tk):
             "locations": self._locations_from_ui(),
             "rows_per_page": self.var_rows_per_page.get(),
             "classification_next": self.var_class_next.get(),
+            "selected_rows":self._chosen,
             "first_row": self.var_first_row.get(),
             "last_row": self.var_last_row.get(),
             "timeout": self.var_timeout.get(),
@@ -683,6 +1010,10 @@ class ControlPanel(tk.Tk):
         self.var_class_next.set(data.get("classification_next", ""))
         self.var_first_row.set(data.get("first_row", self.var_first_row.get()))
         self.var_last_row.set(data.get("last_row", self.var_last_row.get()))
+        chosen=data.get("selected_rows")
+        if isinstance(chosen,dict) and chosen and all(str(k).isdigit() and isinstance(v,str) for k,v in chosen.items()):
+            self._chosen={int(k):v for k,v in chosen.items()}
+            self._scope.set(f"CSV rows · {len(chosen)} selected")
         self.var_timeout.set(data.get("timeout", self.var_timeout.get()))
         self.var_stop_after_success.set(data.get("stop_after_success", False))
         self.var_continue.set(data.get("continue_on_error",False))
@@ -691,50 +1022,189 @@ class ControlPanel(tk.Tk):
         self.var_level.set(data.get("level", "INFO"))
 
     # ---------------------------------------------------------------- actions
+    def _resolve_edits(self):
+        if not self._dirty:
+            return True
+        answer=messagebox.askyesnocancel("Unsaved edits","Save changes to the material CSV?\nNo discards your edits.",parent=self)
+        if answer is None:
+            return False
+        if answer:
+            return self._save_table()
+        self._dirty=False
+        self._load_csv_table()
+        return True
+
     def _browse_csv(self):
-        path = filedialog.askopenfilename(
-            title="Select material CSV",
-            initialdir=str(Path(self.var_csv.get()).parent),
-            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
-        )
+        if self.state!="idle" or not self._resolve_edits():
+            return
+        path=filedialog.askopenfilename(title="Select material CSV",initialdir=str(Path(self.var_csv.get()).parent),
+                                        filetypes=[("CSV files","*.csv"),("All files","*.*")])
         if path:
             self.var_csv.set(path)
             self._load_csv_table()
 
     def _load_csv_table(self):
+        if self.state!="idle" or not self._resolve_edits():
+            return
         self.table.delete(*self.table.get_children())
-        csv_file = Path(self.var_csv.get())
-        if not csv_file.is_file():
-            core.logger.warning(f"CSV file not found: {csv_file}")
-            return
+        self._table_path=None
+        self._rows=[]
+        self._visible_count.set("")
+        self._value.set("")
+        self._dirty=False
+        self._hint.set("Click a material to copy • Double-click any cell to edit")
+        path=Path(self.var_csv.get()).resolve()
         try:
-            with csv_file.open("r",encoding="utf-8-sig",newline="") as stream:
-                rows=list(csv.reader(stream))
-        except Exception as error:
-            core.logger.error(f"Could not read CSV: {error}")
+            raw=path.read_bytes()
+            rows=list(csv.reader(io.StringIO(raw.decode("utf-8-sig"),newline=""),strict=True))
+        except (OSError,UnicodeError,csv.Error) as error:
+            self._hint.set("CSV unavailable. Check the path and file format.")
+            core.logger.error("Could not read CSV: %s",error)
             return
-        count = 0
-        for index in range(core.FIRST_DATA_ROW - 1, len(rows)):
-            row = rows[index]
-            material = core.cell(row, core.MATERIAL_COLUMN)
-            if not material:
-                continue
-            status = core.cell(row, core.STATUS_COLUMN)
-            self.table.insert(
-                "", "end", iid=str(index + 1),
-                values=(
-                    index + 1, material, core.cell(row, core.DESCRIPTION_COLUMN),
-                    core.cell(row, core.GROSS_WEIGHT_COLUMN), core.cell(row, core.NET_WEIGHT_COLUMN),
-                    core.cell(row, core.WEIGHT_UNIT_COLUMN), core.cell(row, core.REFERENCE_COLUMN),
-                    core.cell(row, core.LEVEL3_COLUMN), core.cell(row, core.LEVEL4_COLUMN), status, core.cell(row,12),core.cell(row,13),core.cell(row,14),core.cell(row,15),core.cell(row,16),
-                ),
-                tags=(status_tag(status),),
-            )
-            count += 1
-        core.logger.info(f"Loaded {count} material row(s) from {csv_file.name}.")
+        if self._filter_file!=path:
+            self._column_filters.clear()
+            self._filter_file=path
+        self._csv_bytes,self._rows,self._table_path=raw,rows,path
+        for i in (5,6):
+            label=next((core.cell(r,i) for r in reversed(rows[:2]) if core.cell(r,i)),self._titles[i])
+            self._headers[i]=label[:40]
+        self._update_headings()
+        total=self._render_rows()
+        core.logger.info("Loaded %d material row(s) from %s.",total,path.name)
+
+    def _cell_at(self,event):
+        if self.state!="idle" or self.table.identify_region(event.x,event.y)!="cell":
+            return None
+        item=self.table.identify_row(event.y)
+        column=self.table.identify_column(event.x)
+        if not item or not column or column=="#0":
+            return None
+        key=str(self.table.column(column,"id"))
+        if key in tuple("ABCDEFGHIJKLMNOPQRS"):
+            return int(item),ord(key)-65
+
+    def _copy_material(self,event):
+        target=self._cell_at(event)
+        if target:
+            n,i=target
+            self._value.set(f"{chr(65+i)}{n}    "+core.cell(self._rows[n-1],i))
+        if target and target[1]==0:
+            value=self._rows[target[0]-1][0].strip()
+            self.clipboard_clear()
+            self.clipboard_append(value)
+            self._hint.set("Copied "+value+(" • Unsaved edits" if self._dirty else ""))
+
+    def _edit_cell(self,event):
+        target=self._cell_at(event)
+        if not target:
+            return
+        n,i=target
+        row=self._rows[n-1]
+        if i==core.TIME_COLUMN:
+            self._hint.set("Time taken is recorded automatically during a run.")
+            return "break"
+        old=row[i] if i<len(row) else ""
+        value=simpledialog.askstring(f"Edit {chr(65+i)}{n}",f"Row {n}   •   {self._titles[i]}",
+                                     initialvalue=old,parent=self)
+        if value is None or value==old:
+            return "break"
+        value=value.strip()
+        try:
+            if i==0 and not value:
+                raise ValueError("Material cannot be empty.")
+            if any(c in value for c in "\r\n\t"):
+                raise ValueError("Use a single line without tabs.")
+            if i==17:
+                value=value.capitalize()
+                if value not in ("","Done","Suspected"):
+                    raise ValueError("Use Done, Suspected, or leave the condition blank.")
+            if i in (2,3):
+                value=core.format_sap_weight(value)
+        except ValueError as error:
+            messagebox.showerror("Invalid value",str(error),parent=self)
+            return "break"
+        end=19 if any(core.cell(h,18)==core.TIME_HEADER for h in self._rows[:2]) else 18
+        if i==0 and any(row[11:end]):
+            if not messagebox.askyesno("Change material","Clear progress and recorded time for the new material? The previous material’s progress cannot be transferred.",parent=self):
+                return "break"
+            row[11:end]=[""]*len(row[11:end])
+        elif i>=11 and not messagebox.askyesno("Change recorded status","Editing a status can repeat or skip SAP transactions. Apply this change?",parent=self):
+            return "break"
+        row.extend([""]*max(0,i+1-len(row)))
+        row[i]=value
+        self._value.set(f"{chr(65+i)}{n}    "+value)
+        self._dirty=True
+        if i==0 and self._chosen and n in self._chosen:
+            self._chosen[n]=value
+        self._render_rows()
+        if self.table.exists(str(n)):
+            self.table.see(str(n))
+            self.table.selection_set(str(n))
+            self._value.set(f"{chr(65+i)}{n}    "+value)
+        self._hint.set(f"Unsaved edits • Updated {chr(65+i)}{n} • Click Save CSV")
+        return "break"
+
+    def _save_table(self):
+        if self.state!="idle":
+            return False
+        if not self._dirty:
+            self._hint.set("No unsaved edits")
+            return True
+        path=self._table_path
+        tmp=None
+        try:
+            if path!=Path(self.var_csv.get()).resolve():
+                raise ValueError(f"Restore the original path before saving.\n{path}")
+            stream=io.StringIO(newline="")
+            csv.writer(stream,lineterminator="\r\n" if b"\r\n" in self._csv_bytes else "\n").writerows(self._rows)
+            payload=stream.getvalue().encode("utf-8-sig" if self._csv_bytes.startswith(b"\xef\xbb\xbf") else "utf-8")
+            with tempfile.NamedTemporaryFile(dir=path.parent,delete=False,mode="wb") as f:
+                tmp=Path(f.name)
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            if path.read_bytes()!=self._csv_bytes:
+                raise ValueError("CSV changed outside the panel. Copy your edits and reload before saving.")
+            os.replace(tmp,path)
+            self._csv_bytes=payload
+        except (OSError,ValueError,csv.Error) as error:
+            messagebox.showerror("CSV not saved",str(error),parent=self)
+            return False
+        finally:
+            if tmp:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    core.logger.warning("Cannot remove temporary file %s",tmp)
+        self._dirty=False
+        self._hint.set(f"Saved {path.name} • Double-click a cell to edit")
+        return True
+
+    def _toggle_all_codes(self):
+        selected=self.var_all_codes.get()
+        for var in self.code_vars:
+            var.set(selected)
+
+    def _sync_all_codes(self,*_):
+        self.var_all_codes.set(all(var.get() for var in self.code_vars))
+
+    def _session_status(self,sessions):
+        current=core.session_key(self.var_sap_session.get())
+        active=next((item for item in sessions if core.session_key(item)==current),None)
+        if not active and len(sessions)==1:
+            active=sessions[0]
+        self.session_box["values"]=sessions
+        self.var_sap_session.set(active or "")
+        online=bool(sessions)
+        self.var_sap.set("●  Online" if online else "●  Offline")
+        self.sap_badge.configure(fg=CYAN if online else "#ff92a7")
+        if online and not active:
+            self.var_sap.set("●  Online · Select session")
 
     def _start(self):
         if self.worker and self.worker.is_alive():
+            return
+        if not self._resolve_edits():
             return
         try:
             settings = self._settings_from_ui()
@@ -743,7 +1213,7 @@ class ControlPanel(tk.Tk):
                 raise ValueError(f"Start at row {core.FIRST_DATA_ROW} or later. End must be 0 or at least the start row.")
             if settings.screen_timeout<1 or not 1<=self.var_rows_per_page.get()<=50:
                 raise ValueError("Enter a positive timeout and 1 to 50 locations per page.")
-        except (tk.TclError,ValueError) as error:
+        except (tk.TclError,ValueError,OSError,csv.Error) as error:
             messagebox.showerror("Check settings",str(error))
             return
         if not settings.csv_file.is_file():
@@ -768,7 +1238,7 @@ class ControlPanel(tk.Tk):
             ):
                 return
         if len(core.list_sap_windows()) > 1 and not settings.sap_window:
-            messagebox.showerror("Select SAP session", "Several L1P/200 sessions are open; choose one under 'SAP session'.")
+            messagebox.showerror("Select SAP session", "Several L1P/200 sessions are open; choose one on Overview.")
             return
         try:
             self._save_settings()
@@ -786,6 +1256,7 @@ class ControlPanel(tk.Tk):
         self.tabs.tab(self.errors_page,text="Errors (0)")
         self.var_current.set("Preparing SAP")
         self.overlay_step.set("VW_FillFast   ·   Preparing SAP")
+        self.var_average.set("Average per material  —")
         self.var_ok.set("0")
         self.var_bad.set("0")
         self.var_left.set("0")
@@ -812,11 +1283,18 @@ class ControlPanel(tk.Tk):
         problem=None
         result="Stopped · See activity log"
         try:
-            summary=core.run(settings,prepared=True)
+            if settings.selected_rows:
+                core.logger.info("Explicit CSV rows: %s",sorted(settings.selected_rows))
+            summary=core.run(settings,prepared=True,defaults=defult.BatchDefaults())
             result="Stopped" if summary["stopped"] else "Finished"
             result+=f" · {summary['processed']} complete · {summary['failed']} failed"
+            if summary.get("corrected"):
+                result+=f" · {summary['corrected']} status updates"
         except pyautogui_failsafe_exception() as error:
             problem="Mouse fail-safe triggered. Move the pointer away from the screen corner and check SAP before restarting."
+            path=getattr(error,"screenshot_path",None)
+            if path:
+                problem+="\n\n"+self._error_text(error,path)
             core.logger.error(f"PyAutoGUI fail-safe triggered (mouse in a screen corner): {error}")
         except Exception as error:
             core.logger.error(f"Stopped safely: {error}")
@@ -829,13 +1307,35 @@ class ControlPanel(tk.Tk):
             self.queue.put(("event", "finished", {"result":result,"problem":problem}))
 
     @staticmethod
-    def _error_text(error,path):
+    def _failure_status(path):
+        """Use the actual failure capture. Never read a later material's screen."""
+        if not path or not getattr(core,"SAP_WINDOW",None):
+            return ""
+        try:
+            with Image.open(path) as frame:
+                patch=core._status_patch(frame,core.SAP_WINDOW)
+                if not patch:
+                    return ""
+                _,strip=patch
+                text=core.pytesseract.image_to_string(
+                    strip.resize((strip.width*3,strip.height*3)),lang="eng",config="--psm 7",timeout=3)
+                return " ".join(text.split())[:420] if any(c.isalpha() for c in text) else ""
+        except Exception:
+            core.logger.debug("Status bar unavailable in failure screenshot",exc_info=True)
+            return ""
+
+    def _error_text(self,error,path):
         context=getattr(error,"row_context",None)
         lines=[]
         if context:
             row,material,transaction=context
             lines.append(f"CSV row {row}   ·   Material {material}   ·   {transaction}")
-        lines.append(str(error).strip() or type(error).__name__)
+        status=getattr(self,"_last_failure_status",None)
+        sap_text=status[1] if status and path and status[0]==str(path) else self._failure_status(path)
+        if sap_text:
+            lines.append("SAP status · "+sap_text)
+        if not sap_text or str(error).strip() not in (sap_text,"SAP error: "+sap_text):
+            lines.append(str(error).strip() or type(error).__name__)
         if "save" in str(error).casefold():
             lines.append("Verify the save in SAP before retrying this material.")
         if path:
@@ -904,6 +1404,8 @@ class ControlPanel(tk.Tk):
             subprocess.Popen(["xdg-open", str(path)])
 
     def _on_close(self):
+        if not self._resolve_edits():
+            return
         if self.worker and self.worker.is_alive():
             if not messagebox.askyesno("Automation running", "The automation is still running. Stop it and close?"):
                 return
@@ -924,6 +1426,19 @@ class ControlPanel(tk.Tk):
             self.latest_screen = data["image"]
             self.latest_screen_at = time.time()
             return
+        if kind=="setup_step":
+            self._setup_code=data["code"]
+        if kind=="failure":
+            path=str(data.get("path") or "")
+            status=self._failure_status(path)
+            active=getattr(core,"ACTIVE_STATUS",None)
+            if not status and active and getattr(active,"kind",None) in ("red","yellow"):
+                status=active.text
+            self._last_failure_status=(path,status)
+            if status:
+                core.logger.error("SAP status · %s",status)
+                reason=data["message"]
+                data=dict(data,message="SAP status · "+status+("  |  "+reason if status not in reason else ""))
         self.queue.put(("event", kind, data))
 
     def _drain_queue(self):
@@ -952,9 +1467,16 @@ class ControlPanel(tk.Tk):
         self.after(100, self._drain_queue)
 
     def _handle_event(self, kind, data):
-        if kind=="failure":
+        if kind=="setup_step":
+            text=f"{data['code']} · {'Set defaults' if data['save'] else 'Verify defaults'} · {data['index']}/4"
+            self.var_current.set(text)
+            self.overlay_step.set(text)
+        elif kind=="failure":
             key=str(data["row"])
             self.failures[key]=data
+            self.var_bad.set(str(len(self.failures)))
+            if self.errors.exists(key):
+                self.errors.delete(key)
             self.errors.insert("","end",iid=key,values=(key,data["material"],data["transaction"],data["message"]))
             self.tabs.tab(self.errors_page,text=f"Errors ({len(self.failures)})")
         elif kind=="current":
@@ -966,14 +1488,19 @@ class ControlPanel(tk.Tk):
             status = data["status"]
             if self.table.exists(row):
                 values = list(self.table.item(row, "values"))
-                values[-6] = status
+                values[12] = status
                 if "marks" in data:
-                    values[-5:] = data["marks"]
-                self.table.item(row, values=values, tags=(status_tag(status),))
+                    values[13:18] = data["marks"]
+                    values[18] = data.get("condition",values[18])
+                    if "duration" in data:
+                        values[19:20]=[data["duration"]]
+                self.table.item(row, values=values, tags=(status_tag(status,values[18]),))
                 self.table.see(row)
         elif kind == "step":
             self.var_step.set(data["text"])
         elif kind == "progress":
+            average=data.get("average_seconds")
+            self.var_average.set("Average per material  "+(core.duration_text(average) if average is not None else "—"))
             self.var_ok.set(str(data.get("success",0)))
             self.var_bad.set(str(data.get("failed",0)))
             self.var_left.set(str(max(0,data["total"]-data["done"])))
@@ -989,23 +1516,7 @@ class ControlPanel(tk.Tk):
                 elif data["state"]=="running" and not core.CONTROL.paused:
                     self._set_state("running")
         elif kind == "env":
-            sessions = data["sessions"]
-            if sessions:
-                self.var_sap.set(f"SAP sessions: {len(sessions)}")
-            else:
-                self.var_sap.set("SAP window: NOT FOUND")
-            # Keep the selector in sync with what is open; titles change with the screen.
-            current = self.var_sap_session.get()
-            self.session_box["values"] = sessions
-            if sessions and (not current or current not in sessions):
-                same_session = next((s for s in sessions if core.SAP_TITLE.search(current or "") and
-                                     core.SAP_TITLE.search(current).group(0).casefold() in s.casefold()), None)
-                if same_session:
-                    self.var_sap_session.set(same_session)
-                elif len(sessions) == 1 or not current:
-                    self.var_sap_session.set(sessions[0])
-            elif not sessions:
-                self.var_sap_session.set("")
+            self._session_status(data["sessions"])
             tess = data["tesseract"]
             self.var_tesseract.set(f"Tesseract: {tess}" if tess else "Tesseract: NOT FOUND")
         elif kind == "hotkey":
@@ -1042,6 +1553,8 @@ class ControlPanel(tk.Tk):
         self.var_state.set(state.capitalize())
         self.lbl_state.configure(fg={"idle":MUTED,"paused":"#ffcf70","stopping":"#ff92a7"}.get(state,CYAN))
         self.btn_start.configure(state="disabled" if active else "normal")
+        for control in (self.save_csv_button,self.all_codes_button,*self.code_buttons):
+            control.configure(state="disabled" if active else "normal")
         for b in (self.btn_pause,self.mini_pause):
             b.configure(state="normal" if can_control else "disabled",text="Resume" if state in ("paused","pausing") else "Pause")
         for b in (self.btn_stop,self.mini_stop):
@@ -1125,8 +1638,11 @@ class ControlPanel(tk.Tk):
 
     def _poll_environment(self):
         def worker():
-            sessions = core.list_sap_windows()
-            tess = core.tesseract_status()
+            try:
+                sessions=core.list_sap_windows()
+            except Exception:
+                sessions=[]
+            tess=core.tesseract_status()
             self.queue.put(("event", "env", {"sessions": sessions, "tesseract": tess}))
         threading.Thread(target=worker, daemon=True).start()
         self.after(3000, self._poll_environment)
