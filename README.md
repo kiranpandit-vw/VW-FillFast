@@ -76,15 +76,15 @@ The first MM01 and first MM02 reached in each run check and save their view and 
 | Setting | Shipped value |
 | --- | --- |
 | Industry and type | Mechanical engineering · Unvalued Material |
-| Plant and MRP status | `1400` · `50` |
-| CA01 reference and overall status | `3G8821141` · `4` |
+| Plant and MRP status | `1****` · `50` |
+| CA01 reference and overall status | `3G********` · `4` |
 | Screen timeout | 30 seconds |
 | MMSC locations per page | Up to 10 |
-| MM02 version and description | `E001` · `Lackieren LB` |
+| MM02 version and description | `E00*` · `************ LB` |
 | MM02 validity | Workstation date through `31.12.9999` |
 | MM02 alternative BOM and usage | `1` · `Z` |
 
-Default storage locations are `D0M1`, `F282`, `F283`, `F301`, `F302`, `S2M1`, `S3M1`, `W2M1`, `XDM1`, `XN87`, `XN85`, `XNM1`, `XZM1` and `F221`. Verify them for the destination plant. The CA01 reference must differ from the target material.
+Default storage locations are `D0**`, `F***`, `F28*`, `F3*1`, `F3**`, `S2**`, `S3*1`, `W**1`, `X**1`, `X**7`, `X***`, `X***`, `X***` and `F***`. Verify them for the destination plant. The CA01 reference must differ from the target material.
 
 ## CSV layout
 
